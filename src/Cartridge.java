@@ -190,9 +190,9 @@ public class Cartridge {
     public byte ntPeek(int address, byte[] ciram) { return (byte) mapper.ntPeek(address & 0x2FFF, ciram); }
     public void ntWrite(int address, byte data, byte[] ciram) { mapper.ntWrite(address & 0x2FFF, data & 0xFF, ciram); }
 
-    //Called on every real or approximated PPU A12 rising edge: PPU.clockA12() tracks true edges
-    //for $2006/$2007 accesses, step()'s cycle 257/321 sites approximate it per scanline.
-    public void clockMapperIRQ() { mapper.ppuA12Rise(); }
+    //PPU address line A12 as it appears on the cartridge edge connector; called on every level
+    //change (rendering fetches and $2006/$2007 accesses alike, see PPU.setBusA12()).
+    public void ppuA12(boolean high) { mapper.ppuA12(high); }
 
     public double audioOutput() { return mapper.audioOutput(); }
 

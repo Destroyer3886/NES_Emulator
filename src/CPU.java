@@ -659,6 +659,13 @@ public class CPU {
         dataBus = 0;
         internalDataBus = 0;
         lastBusAddress = 0;
+        //The APU's get/put cycle phase survives the Reset button but not a power cycle; left stale it made
+        //DMC DMA timing after a power-on replay depend (by a cycle) on whatever ran before.
+        dmcParityCycles = 0;
+        pendingCycleAddr = 0;
+        dmcDmaAddress = 0; dmcDummyReadAddr = 0;
+        scratchReqTotalCycles = 0; scratchReqParityCycles = 0;
+        oamDmaPage = 0; oamLatch = 0; oamFrozenAddr = 0;
         resetInternal();
     }
 

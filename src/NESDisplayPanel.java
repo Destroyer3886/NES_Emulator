@@ -112,10 +112,15 @@ public class NESDisplayPanel extends JPanel {
         super.paintComponent(g);
         Rectangle r = getImageBounds();
         g.drawImage(screenImage, r.x, r.y, r.width, r.height, null);
-        if (showInputOverlay) paintInputOverlay(g, r);
+        if (showInputOverlay) paintInputOverlay(g, r, overlayBits, overlayBits2);
     }
 
-    private void paintInputOverlay(Graphics g, Rectangle image) {
+    public boolean isShowInputOverlay() {
+        return showInputOverlay;
+    }
+
+    //Static so the .mp4 dump (VideoDumper) can draw the identical overlay onto its own frames.
+    public static void paintInputOverlay(Graphics g, Rectangle image, int overlayBits, int overlayBits2) {
         Font font = new Font(Font.MONOSPACED, Font.BOLD, 16);
         g.setFont(font);
         FontMetrics fm = g.getFontMetrics();
@@ -140,7 +145,7 @@ public class NESDisplayPanel extends JPanel {
 
     //Width of one controller's rendered letter row (letters plus the spaces between them, not
     //counting a trailing space).
-    private int groupTextWidth(FontMetrics fm, int spaceWidth) {
+    private static int groupTextWidth(FontMetrics fm, int spaceWidth) {
         int width = 0;
         for (int i = 0; i < OVERLAY_LETTERS.length; i++) {
             width += fm.stringWidth(OVERLAY_LETTERS[i]);
@@ -149,7 +154,7 @@ public class NESDisplayPanel extends JPanel {
         return width;
     }
 
-    private void drawOverlayLetters(Graphics g, FontMetrics fm, int x, int y, int bits, int spaceWidth) {
+    private static void drawOverlayLetters(Graphics g, FontMetrics fm, int x, int y, int bits, int spaceWidth) {
         for (int i = 0; i < OVERLAY_LETTERS.length; i++) {
             boolean pressed = (bits & OVERLAY_BITS[i]) != 0;
             g.setColor(pressed ? Color.WHITE : OVERLAY_OFF_COLOR);

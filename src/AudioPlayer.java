@@ -30,6 +30,7 @@ public class AudioPlayer {
     //When true, writeSample still runs the high-pass filter (no click on unmute) but drops the sample.
     //The TAS Maker uses this to silence frames that are only being re-derived (seeking, scrubbing).
     private volatile boolean muted = false;
+    private volatile boolean suppressed = false;
     private Thread playbackThread;
     private volatile SourceDataLine line;
     //Guards every direct SourceDataLine call so flush() can't race the playback thread's write() - see flush().
@@ -142,6 +143,14 @@ public class AudioPlayer {
         if (muted && !wasMuted) flush();
     }
 
+    //Independent of setMuted (which the TAS Maker toggles on its own): silences unclocked-speed emulation,
+    //whose audio arrives far faster than the device can play it.
+    public void setSuppressed(boolean suppressed) {
+        boolean was = this.suppressed;
+        this.suppressed = suppressed;
+        if (suppressed && !was) flush();
+    }
+
     //Discards everything queued, including bytes already inside the SourceDataLine's own buffer - on Windows some
     //DirectSound lines repeat their last buffer when starved, which made audio loop forever after quick scrubbing.
     //SourceDataLine.flush() is only predictable while stopped, so it's bracketed with stop()/start() under lineLock.
@@ -167,7 +176,7 @@ public class AudioPlayer {
         prevInput = sample;
         prevOutput = filtered;
 
-        if (muted) return;
+        if (muted || suppressed) return;
 
         int pcm = (int) Math.round(filtered * 32767.0 * 2.0);
         if (pcm > 32767) pcm = 32767;

@@ -110,6 +110,7 @@ public class Bus {
         controller2Shift = 0;
         strobedThisFrame = false;
         controllerStrobe = false;
+        strobeHighSince = 0;
         NESEmulator.currentFrame = 0;
     }
 
@@ -290,6 +291,7 @@ public class Bus {
         int controller1, controller2, controller1Shift, controller2Shift;
         boolean controllerStrobe;
         boolean strobedThisFrame;
+        long strobeHighSince;
     }
 
     public EmulatorState snapshot() {
@@ -303,6 +305,7 @@ public class Bus {
         s.controller1Shift = controller1Shift; s.controller2Shift = controller2Shift;
         s.controllerStrobe = controllerStrobe;
         s.strobedThisFrame = strobedThisFrame;
+        s.strobeHighSince = strobeHighSince;
         return s;
     }
 
@@ -316,6 +319,7 @@ public class Bus {
         controller1Shift = s.controller1Shift; controller2Shift = s.controller2Shift;
         controllerStrobe = s.controllerStrobe;
         strobedThisFrame = s.strobedThisFrame;
+        strobeHighSince = s.strobeHighSince;
     }
 
     //---- PPU bus -> cartridge connector ---------------------------------------------
@@ -356,10 +360,9 @@ public class Bus {
         return cartridge != null ? cartridge.getMirrorMode() : Cartridge.MirrorMode.VERTICAL;
     }
 
-    //Called on every PPU A12 rising edge (real or approximated) to drive MMC3-style
-    //scanline counters
-    public void clockMapperIRQ() {
-        if (cartridge != null) cartridge.clockMapperIRQ();
+    //Called whenever PPU address line A12 changes level, to drive MMC3-style scanline counters
+    public void ppuA12(boolean high) {
+        if (cartridge != null) cartridge.ppuA12(high);
     }
 
     //One CPU cycle elapsed (called by the CPU core on every cycle it completes); boards

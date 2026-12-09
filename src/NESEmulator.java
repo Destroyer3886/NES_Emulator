@@ -35,6 +35,8 @@ public class NESEmulator extends JFrame implements Runnable {
 
     private volatile boolean running = false;
     private volatile boolean paused = false;
+    //Emulation > Speed: multiple of real NES speed (1.0 = 100%); 0 means unclocked (as fast as the host can go).
+    private volatile double emulationSpeed = 1.0;
 
     //Emulator components
     private final CPU cpu;
@@ -64,6 +66,10 @@ public class NESEmulator extends JFrame implements Runnable {
     private JTextField memoryGotoField;
     //Last-shown value per address, so refreshes only touch changed cells (no flicker/scroll reset).
     private final int[] memorySnapshot = new int[65536];
+    //Rows of the memory table currently inside the viewport (plus a small margin), kept by the
+    //scroll/resize listeners so the per-frame scan only touches bytes the user can see.
+    private volatile int memoryVisibleFirstRow = 0;
+    private volatile int memoryVisibleLastRow = 0;
 
     //Debug viewer windows
     private NametableViewerDialog nametableViewerDialog;
@@ -92,7 +98,7 @@ public class NESEmulator extends JFrame implements Runnable {
     private javax.swing.Timer tasPlayTimer;
     //Recorded per-frame controller 1 bitmask (LSB-first A/B/Select/Start/Up/Down/Left/Right); frame k polls
     //tasInputs.get(k-1), so frame 0 sees nothing. This list is the movie - seeking replays it from power-on.
-    private final List<Integer> tasInputs = new ArrayList<>();
+    private final List<Long> tasInputs = new ArrayList<>();
     //Frames already executed against the live state; shown row is tasFrame - 1.
     private int tasFrame = 0;
     //Number of frames (from 0) whose state matches current tasInputs; rows below are colored green/red (tasRowColor),
@@ -103,17 +109,9 @@ public class NESEmulator extends JFrame implements Runnable {
     private final List<Boolean> tasFrameStrobed = new ArrayList<>();
     //Greenzone checkpoints keyed by executed frame count on a grid of tasSavestateInterval (0, N, 2N...) so seekToFrame
     //restores the nearest floorKey entry instead of replaying from power-on. Frame 0 needs no entry - bus.hardReset() covers it.
-    private final TreeMap<Integer, TasCheckpoint> tasCheckpoints = new TreeMap<>();
-    //Pairs a state checkpoint with the on-screen pixels at that instant - the framebuffer lives in
-    //NESDisplayPanel, not the PPU, so it must be captured/restored alongside the state.
-    private static final class TasCheckpoint {
-        final Bus.EmulatorState state;
-        final int[] pixels;
-        TasCheckpoint(Bus.EmulatorState state, int[] pixels) {
-            this.state = state;
-            this.pixels = pixels;
-        }
-    }
+    //TasGreenzone also keeps the on-screen pixels of each checkpoint and holds the whole store under a memory
+    //budget (thinning out checkpoints far from the playhead), so a long movie can't exhaust the heap.
+    private final TasGreenzone tasGreenzone = new TasGreenzone();
     //"Frames per savestate" (see createTasSettingsDialog). 1 = checkpoint every frame
     //(fastest scrubbing, most memory); higher trades memory for longer backward-seek replay.
     private int tasSavestateInterval = 1;
@@ -124,13 +122,13 @@ public class NESEmulator extends JFrame implements Runnable {
     private final TreeMap<Integer, String> tasMarkers = new TreeMap<>();
     private JDialog tasMarkersDialog;
     //Copy/paste clipboard for the frame timeline: a snapshot of controller bitmasks, not a live view.
-    private List<Integer> tasClipboard = null;
+    private List<Long> tasClipboard = null;
     private JPopupMenu tasContextMenu;
 
     //"Play Movie": real-time playback of a saved .tas without opening the TAS editor, using tasInputs' array semantics
     //(index 0 = power-on row, frame k reads index k-1) inside run()'s loop. Mutually exclusive with r08 playback - starting
     //either clears the other.
-    private List<Integer> playMovieInputs = null;
+    private List<Long> playMovieInputs = null;
     private int playMovieFrame = 1; //mirrors tasFrame: starts at 1 (row 0 free via hardReset())
 
     //.r08 replay-device playback: one (P1, P2) byte pair per frame, MSB-first (A=0x80 down to Right=0x01), the reverse of the
@@ -160,7 +158,18 @@ public class NESEmulator extends JFrame implements Runnable {
     public static int currentFrame;
     private static String SHA1 = "null";
     private static String RomMd5Base64 = ""; //FCEUX-style MD5 of PRG+CHR (no header), base64
+    private static String RomSha1NoHeader = ""; //SHA-1 of the same header-less bytes, hex (matching BizHawk movies)
     private static String RomName = "null";
+
+    //Persistent settings (key bindings, recent files, preferences) - see EmulatorSettings for where they live.
+    private final EmulatorSettings settings = EmulatorSettings.load();
+    private static final String RECENT_ROMS = "rom", RECENT_MOVIES = "movie", RECENT_R08 = "r08";
+    private File currentRomFile = null;
+    private final JMenu recentRomsMenu = new JMenu("Recent ROMs");
+    private final JMenu recentMoviesMenu = new JMenu("Recent Movies");
+    private final JMenu recentR08Menu = new JMenu("Recent .r08 Files");
+    //True while a movie (not the user) is switching a port's device, so that isn't saved as the user's preference.
+    private boolean portChangeFromMovie = false;
 
     public NESEmulator() {
         super("NESEmulator");
@@ -201,12 +210,23 @@ public class NESEmulator extends JFrame implements Runnable {
         nametableViewerDialog = new NametableViewerDialog(this, ppu);
         ppuInspectorDialog = new PPUInspectorDialog(this, ppu);
 
+        //Remembered preferences that the menu bar / TAS Maker read while they are being built.
+        emulationSpeed = Math.max(0, settings.getDouble("speed", 1.0));
+        PPU.oamDecayEnabled = settings.getBoolean("oamDecay", PPU.oamDecayEnabled);
+        tasSavestateInterval = Math.max(1, Math.min(3600, settings.getInt("tas.savestateInterval", tasSavestateInterval)));
+        tasShowPort2 = settings.getBoolean("tas.showPort2", false);
+        tasShowCommands = settings.getBoolean("tas.showCommands", false);
+
         setJMenuBar(createMenuBar());
         setLayout(new BorderLayout());
         add(displayPanel, BorderLayout.CENTER);
 
         pack();
         setLocationRelativeTo(null);
+        restoreWindowBounds();
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosing(java.awt.event.WindowEvent e) { saveWindowBounds(); finishVideoDumpOnExit(); }
+        });
 
         createTraceWindow();
         createMemoryInspector();
@@ -214,6 +234,163 @@ public class NESEmulator extends JFrame implements Runnable {
         createControllerSetupDialog();
         setupController();
         preciseTraceDialog = new PreciseTraceDialog(this, cpu, ppu, bus, displayPanel, new PreciseTraceHost());
+        applySavedControllerSettings();
+        applyAudioSpeed();
+    }
+
+    //Key bindings, port devices and the controller dialog's checkboxes, as they were left last time.
+    private void applySavedControllerSettings() {
+        for (int i = 0; i < BUTTON_NAMES.length; i++) {
+            int key = settings.getInt("key." + BUTTON_NAMES[i], DEFAULT_KEYS[i]);
+            keyBindings.put(BUTTON_NAMES[i], key);
+            keybindButtons.get(BUTTON_NAMES[i]).setText(KeyEvent.getKeyText(key));
+        }
+        allowDpadConflicts = settings.getBoolean("allowDpadConflicts", false);
+        allowDpadConflictsCheckbox.setSelected(allowDpadConflicts);
+        boolean overlay = settings.getBoolean("showInputOverlay", false);
+        showInputOverlayCheckbox.setSelected(overlay);
+        displayPanel.setShowInputOverlay(overlay);
+        portChangeFromMovie = true; //restoring, not changing: nothing to save
+        try {
+            setPortDevice(1, "Zapper".equals(settings.getString("port1", "Controller")));
+            setPortDevice(2, "Zapper".equals(settings.getString("port2", "Controller")));
+        } finally {
+            portChangeFromMovie = false;
+        }
+    }
+
+    private void saveKeyBindings() {
+        for (String name : BUTTON_NAMES) settings.set("key." + name, keyBindings.get(name));
+    }
+
+    //The plain (non-full-screen) window position and size, restored only if it still lands on a connected monitor.
+    private void restoreWindowBounds() {
+        int w = settings.getInt("window.w", -1), h = settings.getInt("window.h", -1);
+        if (w < getMinimumSize().width || h < getMinimumSize().height) return;
+        Rectangle saved = new Rectangle(settings.getInt("window.x", 0), settings.getInt("window.y", 0), w, h);
+        for (GraphicsDevice device : GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+            Rectangle visible = device.getDefaultConfiguration().getBounds().intersection(saved);
+            if (visible.width >= 100 && visible.height >= 50) {
+                setBounds(saved);
+                return;
+            }
+        }
+    }
+
+    private void saveWindowBounds() {
+        Rectangle bounds = fullScreen ? windowedBounds : getBounds();
+        if (bounds == null || (getExtendedState() & Frame.MAXIMIZED_BOTH) != 0) return;
+        settings.set("window.x", bounds.x);
+        settings.set("window.y", bounds.y);
+        settings.set("window.w", bounds.width);
+        settings.set("window.h", bounds.height);
+    }
+
+    //File choosers reopen in the folder last used for that kind of file ("rom", "movie", "r08").
+    private JFileChooser inLastDir(JFileChooser chooser, String kind) {
+        String dir = settings.getString("dir." + kind, null);
+        if (dir != null && new File(dir).isDirectory()) chooser.setCurrentDirectory(new File(dir));
+        return chooser;
+    }
+
+    private void rememberDir(String kind, File chosen) {
+        File parent = chosen.getAbsoluteFile().getParentFile();
+        if (parent != null) settings.set("dir." + kind, parent.getPath());
+    }
+
+    private EmulatorSettings.Recent recentEntry(File file) {
+        EmulatorSettings.Recent entry = new EmulatorSettings.Recent(file.getAbsolutePath());
+        if (currentRomFile != null) entry.with("rom", currentRomFile.getAbsolutePath());
+        return entry;
+    }
+
+    //Rebuilds the three "Recent ..." submenus from the saved lists.
+    private void rebuildRecentMenus() {
+        fillRecentMenu(recentRomsMenu, RECENT_ROMS, r -> new File(r.path).getName(), this::openRecentRom);
+        fillRecentMenu(recentMoviesMenu, RECENT_MOVIES, r -> new File(r.path).getName(), this::playRecentMovie);
+        fillRecentMenu(recentR08Menu, RECENT_R08, r -> new File(r.path).getName() + "   [" + describeR08Mode(r) + "]", this::playRecentR08);
+    }
+
+    private void fillRecentMenu(JMenu menu, String kind, java.util.function.Function<EmulatorSettings.Recent, String> label,
+                                java.util.function.Consumer<EmulatorSettings.Recent> open) {
+        menu.removeAll();
+        List<EmulatorSettings.Recent> list = settings.recents(kind);
+        if (list.isEmpty()) {
+            JMenuItem empty = new JMenuItem("(none yet)");
+            empty.setEnabled(false);
+            menu.add(empty);
+            return;
+        }
+        int number = 1;
+        for (EmulatorSettings.Recent recent : list) {
+            JMenuItem item = new JMenuItem(number++ + ". " + label.apply(recent));
+            String rom = recent.get("rom");
+            item.setToolTipText(rom == null ? recent.path : "<html>" + htmlEscape(recent.path) + "<br>ROM: " + htmlEscape(rom) + "</html>");
+            item.addActionListener(e -> {
+                if (!new File(recent.path).isFile()) {
+                    JOptionPane.showMessageDialog(this, "This file no longer exists, so it was removed from the list:\n" + recent.path,
+                            "File not found", JOptionPane.WARNING_MESSAGE);
+                    settings.removeRecent(kind, recent.path);
+                    rebuildRecentMenus();
+                    return;
+                }
+                open.accept(recent);
+            });
+            menu.add(item);
+        }
+        menu.addSeparator();
+        JMenuItem clear = new JMenuItem("Clear List");
+        clear.addActionListener(e -> {
+            settings.clearRecents(kind);
+            rebuildRecentMenus();
+        });
+        menu.add(clear);
+    }
+
+    private static String htmlEscape(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    private static String describeR08Mode(EmulatorSettings.Recent r) {
+        if (r.getBoolean("ace")) return "ACE mode";
+        if (r.getBoolean("transition")) return "per-strobe from frame " + r.getInt("transitionFrame", 0);
+        return "per-frame";
+    }
+
+    //Before replaying a recent movie / .r08: make sure a ROM is loaded, preferring the one it was last played with.
+    //Returns false if playback should not go ahead.
+    private boolean ensureRomForRecent(EmulatorSettings.Recent recent) {
+        String romPath = recent.get("rom");
+        File rom = romPath == null ? null : new File(romPath);
+        if (rom == null || !rom.isFile()) return requireRom();
+        if (currentRomFile != null && EmulatorSettings.samePath(currentRomFile.getAbsolutePath(), rom.getAbsolutePath())) return true;
+        if (!romLoaded()) return loadRomFile(rom);
+        int choice = JOptionPane.showConfirmDialog(this,
+                "\"" + new File(recent.path).getName() + "\" was last played with \"" + rom.getName() + "\",\nbut \""
+                        + (currentRomFile != null ? currentRomFile.getName() : RomName) + "\" is loaded.\n\nSwitch to \"" + rom.getName() + "\" first?",
+                "Different ROM loaded", JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+        if (choice == JOptionPane.YES_OPTION) return loadRomFile(rom);
+        return choice == JOptionPane.NO_OPTION;
+    }
+
+    private void openRecentRom(EmulatorSettings.Recent recent) {
+        loadRomFile(new File(recent.path));
+    }
+
+    private void playRecentMovie(EmulatorSettings.Recent recent) {
+        if (blockedByPreciseTrace()) return;
+        if (!ensureRomForRecent(recent)) return;
+        playMovieFile(new File(recent.path));
+    }
+
+    //Replays a recent .r08 straight away with the options it was last played with (no options dialog).
+    private void playRecentR08(EmulatorSettings.Recent recent) {
+        if (blockedByPreciseTrace()) return;
+        if (!ensureRomForRecent(recent)) return;
+        File file = new File(recent.path);
+        byte[] data = readR08File(file, this);
+        if (data == null) return;
+        startR08Playback(file, data, recent.getBoolean("ace"), recent.getBoolean("transition"), recent.getInt("transitionFrame", 0));
     }
 
     //Bridges the Precise Tracing window to the TAS Maker's frame bookkeeping: tasAdvanceOneFrame() split into
@@ -228,8 +405,8 @@ public class NESEmulator extends JFrame implements Runnable {
             setTasPlaying(false);
             audioPlayer.setMuted(true); //never audible: this is a slowed-down seek, not Play
             grew = tasFrame >= tasInputs.size();
-            if (grew) tasInputs.add(0);
-            int bits = tasInputs.get(tasFrame - 1);
+            if (grew) tasInputs.add(0L);
+            long bits = tasInputs.get(tasFrame - 1);
             preciseTraceRow = tasFrame;
             synchronized (emulationLock) {
                 applyTasInput(bits);
@@ -492,8 +669,8 @@ public class NESEmulator extends JFrame implements Runnable {
         portPanel.setBorder(BorderFactory.createEmptyBorder(10, 10, 0, 10));
         port1DeviceCombo = new JComboBox<>(PORT_DEVICES);
         port2DeviceCombo = new JComboBox<>(PORT_DEVICES);
-        port1DeviceCombo.addActionListener(e -> applyPortDevices());
-        port2DeviceCombo.addActionListener(e -> applyPortDevices());
+        port1DeviceCombo.addActionListener(e -> { applyPortDevices(); savePortDevices(); });
+        port2DeviceCombo.addActionListener(e -> { applyPortDevices(); savePortDevices(); });
         portPanel.add(new JLabel("Port 1", SwingConstants.RIGHT));
         portPanel.add(port1DeviceCombo);
         portPanel.add(new JLabel("Port 2", SwingConstants.RIGHT));
@@ -510,10 +687,16 @@ public class NESEmulator extends JFrame implements Runnable {
         }
 
         allowDpadConflictsCheckbox = new JCheckBox("Allow D-Pad Conflicts", false);
-        allowDpadConflictsCheckbox.addActionListener(e -> allowDpadConflicts = allowDpadConflictsCheckbox.isSelected());
+        allowDpadConflictsCheckbox.addActionListener(e -> {
+            allowDpadConflicts = allowDpadConflictsCheckbox.isSelected();
+            settings.set("allowDpadConflicts", allowDpadConflicts);
+        });
 
         showInputOverlayCheckbox = new JCheckBox("Show Input Overlay", false);
-        showInputOverlayCheckbox.addActionListener(e -> displayPanel.setShowInputOverlay(showInputOverlayCheckbox.isSelected()));
+        showInputOverlayCheckbox.addActionListener(e -> {
+            displayPanel.setShowInputOverlay(showInputOverlayCheckbox.isSelected());
+            settings.set("showInputOverlay", showInputOverlayCheckbox.isSelected());
+        });
 
         JButton restoreDefaultsButton = new JButton("Restore Defaults");
         restoreDefaultsButton.addActionListener(e -> restoreDefaultKeybinds());
@@ -549,6 +732,13 @@ public class NESEmulator extends JFrame implements Runnable {
         }
         displayPanel.setCursor(attached ? Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR) : Cursor.getDefaultCursor());
         rebuildTasColumns();
+    }
+
+    //Only a choice the user made in the Controller Setup dialog is remembered - not a movie switching the port.
+    private void savePortDevices() {
+        if (portChangeFromMovie) return;
+        settings.set("port1", PORT_DEVICES[port1DeviceCombo.getSelectedIndex()]);
+        settings.set("port2", PORT_DEVICES[port2DeviceCombo.getSelectedIndex()]);
     }
 
     private void setPortDevice(int port, boolean isZapper) {
@@ -594,6 +784,7 @@ public class NESEmulator extends JFrame implements Runnable {
             if (e.getKeyCode() != KeyEvent.VK_ESCAPE) {
                 keyBindings.put(buttonName, e.getKeyCode());
                 bindButton.setText(KeyEvent.getKeyText(e.getKeyCode()));
+                saveKeyBindings();
             } else {
                 bindButton.setText(previousText);
             }
@@ -608,6 +799,7 @@ public class NESEmulator extends JFrame implements Runnable {
             keyBindings.put(BUTTON_NAMES[i], DEFAULT_KEYS[i]);
             keybindButtons.get(BUTTON_NAMES[i]).setText(KeyEvent.getKeyText(DEFAULT_KEYS[i]));
         }
+        saveKeyBindings();
     }
 
     //Backs the memory inspector table ($0000-$FFFF, 16 bytes/row, plus address/ASCII columns), reading live from the
@@ -669,32 +861,45 @@ public class NESEmulator extends JFrame implements Runnable {
     //insert, save/load, blank frame = 0) keeps working unchanged: bits 8-16 = X+1 and bits 17-25 = Y+1 (0 = that
     //coordinate is blank; a blank coordinate means the gun points off screen), bit 26 = trigger pulled.
     //There is one Zapper record per frame; it drives whichever port(s) have "Zapper" selected in Controller Setup.
-    private static final int TAS_ZAPPER_X_SHIFT = 8;
-    private static final int TAS_ZAPPER_Y_SHIFT = 17;
-    private static final int TAS_ZAPPER_COORD_MASK = 0x1FF;
-    private static final int TAS_ZAPPER_TRIGGER_BIT = 1 << 26;
-    private static int tasZapperX(int v) { return ((v >> TAS_ZAPPER_X_SHIFT) & TAS_ZAPPER_COORD_MASK) - 1; }
-    private static int tasZapperY(int v) { return ((v >> TAS_ZAPPER_Y_SHIFT) & TAS_ZAPPER_COORD_MASK) - 1; }
-    private static boolean tasZapperTrigger(int v) { return (v & TAS_ZAPPER_TRIGGER_BIT) != 0; }
+    //Controller 2 (bits 32-39, same button order) and the console's Reset / Power buttons (bits 40 / 41, acted on at
+    //the start of the frame) sit above that; they exist so FCEUX / BizHawk movies import losslessly. The layout is
+    //shared with MovieImporter, which produces these values.
+    private static final int TAS_ZAPPER_X_SHIFT = MovieImporter.ZAPPER_X_SHIFT;
+    private static final int TAS_ZAPPER_Y_SHIFT = MovieImporter.ZAPPER_Y_SHIFT;
+    private static final long TAS_ZAPPER_COORD_MASK = MovieImporter.ZAPPER_COORD_MASK;
+    private static final long TAS_ZAPPER_TRIGGER_BIT = MovieImporter.ZAPPER_TRIGGER_BIT;
+    private static final int TAS_P2_SHIFT = MovieImporter.P2_SHIFT;
+    private static final long TAS_RESET_BIT = MovieImporter.RESET_BIT;
+    private static final long TAS_POWER_BIT = MovieImporter.POWER_BIT;
+    private static int tasZapperX(long v) { return (int) ((v >> TAS_ZAPPER_X_SHIFT) & TAS_ZAPPER_COORD_MASK) - 1; }
+    private static int tasZapperY(long v) { return (int) ((v >> TAS_ZAPPER_Y_SHIFT) & TAS_ZAPPER_COORD_MASK) - 1; }
+    private static boolean tasZapperTrigger(long v) { return (v & TAS_ZAPPER_TRIGGER_BIT) != 0; }
     //x/y of -1 = blank. Each coordinate is stored independently so typing X before Y doesn't lose the X.
-    private static int tasWithZapperAim(int v, int x, int y) {
+    private static long tasWithZapperAim(long v, int x, int y) {
         x = Math.max(-1, Math.min(x, NESDisplayPanel.VIEW_WIDTH - 1));
         y = Math.max(-1, Math.min(y, NESDisplayPanel.VIEW_HEIGHT - 1));
         v &= ~((TAS_ZAPPER_COORD_MASK << TAS_ZAPPER_X_SHIFT) | (TAS_ZAPPER_COORD_MASK << TAS_ZAPPER_Y_SHIFT));
-        return v | ((x + 1) << TAS_ZAPPER_X_SHIFT) | ((y + 1) << TAS_ZAPPER_Y_SHIFT);
+        return v | ((long) (x + 1) << TAS_ZAPPER_X_SHIFT) | ((long) (y + 1) << TAS_ZAPPER_Y_SHIFT);
     }
 
     //Timeline columns depend on what is plugged into the ports: a Controller on port 1 shows the eight button
-    //columns, a Zapper on either port shows X / Y (typed) and T (trigger toggle). Port 2 controllers aren't
-    //recorded by the TAS Maker, so a Controller on port 2 adds nothing.
+    //columns, a Zapper on either port shows X / Y (typed) and T (trigger toggle). The controller 2 and Reset / Power
+    //columns are optional (TAS Maker Settings); loading a movie that uses them switches them on.
+    private boolean tasShowPort2 = false;
+    private boolean tasShowCommands = false;
+    private JCheckBox tasShowPort2Checkbox;
+    private JCheckBox tasShowCommandsCheckbox;
     private enum TasColumnKind { FRAME, BUTTON, ZAPPER_X, ZAPPER_Y, ZAPPER_TRIGGER }
     private static final class TasColumn {
         final TasColumnKind kind;
-        final String name;
-        final int bit; //for BUTTON / ZAPPER_TRIGGER
-        TasColumn(TasColumnKind kind, String name, int bit) {
+        final String name;   //column header
+        final String letter; //drawn in a pressed cell
+        final long bit; //for BUTTON / ZAPPER_TRIGGER
+        TasColumn(TasColumnKind kind, String name, long bit) { this(kind, name, name, bit); }
+        TasColumn(TasColumnKind kind, String name, String letter, long bit) {
             this.kind = kind;
             this.name = name;
+            this.letter = letter;
             this.bit = bit;
         }
         boolean isToggle() { return kind == TasColumnKind.BUTTON || kind == TasColumnKind.ZAPPER_TRIGGER; }
@@ -717,12 +922,27 @@ public class NESEmulator extends JFrame implements Runnable {
             cols.add(new TasColumn(TasColumnKind.ZAPPER_Y, "Y", 0));
             cols.add(new TasColumn(TasColumnKind.ZAPPER_TRIGGER, "T", TAS_ZAPPER_TRIGGER_BIT));
         }
+        if (tasShowPort2 && !zapper2) {
+            for (int i = 0; i < TAS_BUTTON_BITS.length; i++) {
+                cols.add(new TasColumn(TasColumnKind.BUTTON, "2" + TAS_BUTTON_NAMES[i], TAS_BUTTON_NAMES[i],
+                        (long) TAS_BUTTON_BITS[i] << TAS_P2_SHIFT));
+            }
+        }
+        if (tasShowCommands) {
+            cols.add(new TasColumn(TasColumnKind.BUTTON, "Rst", "R", TAS_RESET_BIT));
+            cols.add(new TasColumn(TasColumnKind.BUTTON, "Pwr", "P", TAS_POWER_BIT));
+        }
         return cols;
     }
 
     //Recomputes the column set after a port device change; safe before the TAS window exists.
     private void rebuildTasColumns() {
         tasColumns = computeTasColumns();
+        if (tasBruteDialog != null) {
+            rebuildTasBruteButtons();
+            updateTasBruteCount();
+            tasBruteDialog.pack();
+        }
         if (tasTable == null) return;
         if (tasTable.isEditing()) tasTable.getCellEditor().cancelCellEditing();
         suppressTasSelectionEvents = true;
@@ -776,7 +996,7 @@ public class NESEmulator extends JFrame implements Runnable {
         @Override
         public Object getValueAt(int row, int col) {
             TasColumn c = tasColumns.get(col);
-            int v = tasInputs.get(row);
+            long v = tasInputs.get(row);
             switch (c.kind) {
                 case FRAME: return row;
                 case ZAPPER_X: { int x = tasZapperX(v); return x < 0 ? "" : Integer.toString(x); }
@@ -856,7 +1076,7 @@ public class NESEmulator extends JFrame implements Runnable {
         public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
                                                          boolean hasFocus, int row, int column) {
             setPressed(Boolean.TRUE.equals(value));
-            setLetter(tasColumns.get(table.convertColumnIndexToModel(column)).name);
+            setLetter(tasColumns.get(table.convertColumnIndexToModel(column)).letter);
             setBackground(isSelected ? table.getSelectionBackground() : tasRowColor(row));
             return this;
         }
@@ -917,7 +1137,28 @@ public class NESEmulator extends JFrame implements Runnable {
         installMemoryContextMenu();
 
         memoryDialog.add(topPanel, BorderLayout.NORTH);
-        memoryDialog.add(new JScrollPane(memoryTable), BorderLayout.CENTER);
+        JScrollPane memoryScroll = new JScrollPane(memoryTable);
+        memoryDialog.add(memoryScroll, BorderLayout.CENTER);
+
+        //Track which rows are on screen; Swing repaints newly scrolled-in rows from live bus
+        //reads on its own, and the next frame's scan picks them up from the updated range.
+        memoryScroll.getViewport().addChangeListener(e -> updateMemoryVisibleRows());
+        memoryDialog.addComponentListener(new java.awt.event.ComponentAdapter() {
+            @Override public void componentResized(java.awt.event.ComponentEvent e) { updateMemoryVisibleRows(); }
+            @Override public void componentShown(java.awt.event.ComponentEvent e) { updateMemoryVisibleRows(); }
+        });
+        updateMemoryVisibleRows();
+    }
+
+    //EDT only. Margin of a few rows so a small scroll never shows a stale byte before the next scan.
+    private void updateMemoryVisibleRows() {
+        Rectangle visible = memoryTable.getVisibleRect();
+        int first = memoryTable.rowAtPoint(new Point(0, visible.y));
+        int last = memoryTable.rowAtPoint(new Point(0, visible.y + Math.max(visible.height - 1, 0)));
+        if (first < 0) first = 0;
+        if (last < 0) last = MemoryTableModel.ROWS - 1;
+        memoryVisibleFirstRow = Math.max(0, first - 4);
+        memoryVisibleLastRow = Math.min(MemoryTableModel.ROWS - 1, last + 4);
     }
 
     //Right-click on a byte cell (columns 1-16) opens an Override/Freeze menu for that address.
@@ -979,10 +1220,12 @@ public class NESEmulator extends JFrame implements Runnable {
 
     private void createTASMakerWindow() {
         tasDialog = new JDialog(this, "TAS Maker", false);
-        tasDialog.setSize(520, 600);
+        tasDialog.setSize(580, 600);
         tasDialog.setLayout(new BorderLayout());
 
         JPanel topPanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        //Second toolbar row (file / settings): one row no longer fits the window's default width.
+        JPanel fileRowPanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
 
         tasPlayButton = new JToggleButton("Play");
         tasPlayButton.addActionListener(e -> setTasPlaying(tasPlayButton.isSelected()));
@@ -1000,17 +1243,23 @@ public class NESEmulator extends JFrame implements Runnable {
         addInputsButton.addActionListener(e -> showAddInputsMenu(addInputsButton));
         topPanel.add(addInputsButton);
 
+        JButton bruteForceButton = new JButton("Brute Force...");
+        bruteForceButton.setToolTipText("Searches input combinations over the selected frames for wanted RAM values.");
+        bruteForceButton.addActionListener(e -> openTasBruteForceDialog());
+        topPanel.add(bruteForceButton);
+
         JButton saveButton = new JButton("Save TAS...");
         saveButton.addActionListener(e -> saveTas());
-        topPanel.add(saveButton);
+        fileRowPanel.add(saveButton);
 
         JButton loadButton = new JButton("Load TAS...");
+        loadButton.setToolTipText("Opens a .tas file, or imports an FCEUX (.fm2, .fm3) or BizHawk (.bk2, .tasproj) movie.");
         loadButton.addActionListener(e -> loadTas());
-        topPanel.add(loadButton);
+        fileRowPanel.add(loadButton);
 
         JButton settingsButton = new JButton("Settings...");
         settingsButton.addActionListener(e -> openTasSettingsDialog());
-        topPanel.add(settingsButton);
+        fileRowPanel.add(settingsButton);
 
         tasTableModel = new TasTableModel();
         //Only the Frame# column drives selection/playhead; button cells are painted, never selected. This only sees
@@ -1047,6 +1296,11 @@ public class NESEmulator extends JFrame implements Runnable {
         });
 
         tasContextMenu = buildTasContextMenu();
+        //Delete key = context menu's "Delete" (not while typing in a Zapper cell - the editor has focus then).
+        tasTable.getInputMap(JComponent.WHEN_FOCUSED).put(KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0), "deleteTasFrames");
+        tasTable.getActionMap().put("deleteTasFrames", new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent e) { deleteSelectedTasFrames(); }
+        });
         tasTable.addMouseListener(new java.awt.event.MouseAdapter() {
             @Override public void mousePressed(java.awt.event.MouseEvent e) { maybeShowTasContextMenu(e); }
             @Override public void mouseReleased(java.awt.event.MouseEvent e) { maybeShowTasContextMenu(e); }
@@ -1113,7 +1367,7 @@ public class NESEmulator extends JFrame implements Runnable {
                 if (col >= 1 && row >= 0 && row < tasInputs.size()) {
                     TasColumn column = tasColumns.get(tasTable.convertColumnIndexToModel(col));
                     if (!column.isToggle()) return; //X / Y cells are typed, not painted
-                    int bit = column.bit;
+                    long bit = column.bit;
                     tasPaintColumn = col;
                     tasPaintBit = bit;
                     tasPaintValue = (tasInputs.get(row) & bit) == 0;
@@ -1157,7 +1411,10 @@ public class NESEmulator extends JFrame implements Runnable {
             });
         });
 
-        tasDialog.add(topPanel, BorderLayout.NORTH);
+        JPanel toolbarPanel = new JPanel(new GridLayout(2, 1));
+        toolbarPanel.add(topPanel);
+        toolbarPanel.add(fileRowPanel);
+        tasDialog.add(toolbarPanel, BorderLayout.NORTH);
         tasDialog.add(tasScrollPane, BorderLayout.CENTER);
 
         tasDialog.addWindowListener(new java.awt.event.WindowAdapter() {
@@ -1182,13 +1439,32 @@ public class NESEmulator extends JFrame implements Runnable {
 
         addIntSetting(settingsPanel, gbc, "Frames per savestate:", 1, 3600,
                 () -> tasSavestateInterval,
-                v -> tasSavestateInterval = v);
+                v -> { tasSavestateInterval = v; settings.set("tas.savestateInterval", v); });
+
+        gbc.gridx = 0;
+        gbc.gridwidth = 2;
+        tasShowPort2Checkbox = new JCheckBox("Show controller 2 columns", tasShowPort2);
+        tasShowPort2Checkbox.addActionListener(e -> {
+            setTasOptionalColumns(tasShowPort2Checkbox.isSelected(), tasShowCommands);
+            settings.set("tas.showPort2", tasShowPort2);
+        });
+        settingsPanel.add(tasShowPort2Checkbox, gbc);
+        gbc.gridy++;
+        tasShowCommandsCheckbox = new JCheckBox("Show Reset / Power columns", tasShowCommands);
+        tasShowCommandsCheckbox.setToolTipText("A marked frame presses the console's Reset button (or cycles power) right before that frame runs.");
+        tasShowCommandsCheckbox.addActionListener(e -> {
+            setTasOptionalColumns(tasShowPort2, tasShowCommandsCheckbox.isSelected());
+            settings.set("tas.showCommands", tasShowCommands);
+        });
+        settingsPanel.add(tasShowCommandsCheckbox, gbc);
+        gbc.gridy++;
+        gbc.gridwidth = 1;
 
         JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT));
         JButton clearButton = new JButton("Clear Savestates");
         clearButton.setToolTipText("Frees all cached TAS Maker checkpoints without touching recorded inputs - "
                 + "the next seek just replays from power-on again until new checkpoints accumulate.");
-        clearButton.addActionListener(e -> tasCheckpoints.clear());
+        clearButton.addActionListener(e -> tasGreenzone.clear());
         buttonPanel.add(clearButton);
 
         tasSettingsDialog.add(settingsPanel, BorderLayout.CENTER);
@@ -1221,7 +1497,7 @@ public class NESEmulator extends JFrame implements Runnable {
     //Anchor row of an in-progress right-drag-select on Frame#, or -1 if none active.
     private int tasRightDragAnchor = -1;
     private Integer tasPaintColumn = null;
-    private int tasPaintBit = 0;
+    private long tasPaintBit = 0;
     private boolean tasPaintValue;
     private int tasPaintLastRow = -1;
 
@@ -1230,7 +1506,7 @@ public class NESEmulator extends JFrame implements Runnable {
         if (tasPaintColumn == null) return;
         row = Math.max(0, Math.min(row, tasInputs.size() - 1));
         if (row == tasPaintLastRow) return;
-        int bit = tasPaintBit;
+        long bit = tasPaintBit;
         int step = row > tasPaintLastRow ? 1 : -1;
         for (int r = tasPaintLastRow + step; ; r += step) {
             editFrameInput(r, bit, tasPaintValue);
@@ -1242,6 +1518,7 @@ public class NESEmulator extends JFrame implements Runnable {
     private void openTasMaker() {
         if (!requireRom()) return;
         tasActive = true;
+        applyAudioSpeed();
         audioPlayer.setMuted(true);
         //Frame 0 must mean power-on; reset here the first time so pre-TAS-Maker play doesn't
         //shift that. Skip if a movie/playhead already exists (reopening the TAS Maker).
@@ -1251,12 +1528,12 @@ public class NESEmulator extends JFrame implements Runnable {
             }
             //Row 0 is hardware's pre-execution power-on state: it always exists and needs no simulation (bus.hardReset()
             //above IS that state), so tasFrame starts at 1 ("row 0 exists, nothing beyond it yet").
-            tasInputs.add(0);
+            tasInputs.add(0L);
             tasFrame = 1;
             tasValidFrontier = 1;
             tasFrameStrobed.clear();
             tasFrameStrobed.add(false); //row 0 is never polled - nothing has booted yet
-            tasCheckpoints.clear();
+            tasGreenzone.clear();
             renderFrameWithOverlay();
         }
         tasTableModel.fireTableDataChanged();
@@ -1269,12 +1546,14 @@ public class NESEmulator extends JFrame implements Runnable {
         if (blockedByPreciseTrace()) return;
         setTasPlaying(false);
         tasActive = false;
+        applyAudioSpeed();
         if (preciseTraceDialog != null) preciseTraceDialog.refreshAvailability();
         audioPlayer.setMuted(false);
         tasDialog.setVisible(false);
         //Hand controller 1 back to the keyboard and the Zapper back to the mouse.
         zapper.endScripted();
         setController1Tracked(controller1Bits | queuedInputBits);
+        setController2Tracked(0);
     }
 
     private void setTasPlaying(boolean playing) {
@@ -1300,10 +1579,10 @@ public class NESEmulator extends JFrame implements Runnable {
     private void tasAdvanceOneFrame() {
         if (preciseTraceActive) return;
         boolean grew = tasFrame >= tasInputs.size();
-        if (grew) tasInputs.add(0);
+        if (grew) tasInputs.add(0L);
         //Row 0 is pre-seeded by openTasMaker()/loadTas() with tasFrame starting at 1, so tasInputs.get(tasFrame-1)
         //always has a real row behind it.
-        int bits = tasInputs.get(tasFrame - 1);
+        long bits = tasInputs.get(tasFrame - 1);
         //Play is real-time, so always audible.
         audioPlayer.setMuted(false);
         int executedRow = tasFrame;
@@ -1337,11 +1616,9 @@ public class NESEmulator extends JFrame implements Runnable {
             if (targetFrame > tasFrame && tasFrame <= tasValidFrontier) {
                 replayFrom = tasFrame;
             } else {
-                Integer checkpointKey = tasCheckpoints.floorKey(targetFrame);
+                Integer checkpointKey = tasGreenzone.floorKey(targetFrame);
                 if (checkpointKey != null) {
-                    TasCheckpoint checkpoint = tasCheckpoints.get(checkpointKey);
-                    bus.restore(checkpoint.state);
-                    displayPanel.restorePixels(checkpoint.pixels);
+                    tasGreenzone.get(checkpointKey).restore(bus, displayPanel);
                     replayFrom = checkpointKey;
                 } else {
                     bus.hardReset();
@@ -1350,12 +1627,19 @@ public class NESEmulator extends JFrame implements Runnable {
                     replayFrom = 1;
                 }
             }
-            for (int i = replayFrom; i < targetFrame; i++) {
-                int bits = i - 1 < tasInputs.size() ? tasInputs.get(i - 1) : 0;
-                applyTasInput(bits);
-                updateEmulationFrame("TAS row " + i + " (seek to " + targetFrame + ")");
-                recordFrameStrobe(i);
-                maybeCaptureTasCheckpoint(i + 1);
+            //An .mp4 dump keeps frames that carry on from what was on screen (frame advance, forward seek) but not
+            //a rewind's off-screen replay from a savestate, which would splice old footage into the video.
+            dumpSkipFrames = replayFrom != tasFrame;
+            try {
+                for (int i = replayFrom; i < targetFrame; i++) {
+                    long bits = i - 1 < tasInputs.size() ? tasInputs.get(i - 1) : 0;
+                    applyTasInput(bits);
+                    updateEmulationFrame("TAS row " + i + " (seek to " + targetFrame + ")");
+                    recordFrameStrobe(i);
+                    maybeCaptureTasCheckpoint(i + 1);
+                }
+            } finally {
+                dumpSkipFrames = false;
             }
             tasFrame = targetFrame;
         }
@@ -1365,10 +1649,15 @@ public class NESEmulator extends JFrame implements Runnable {
         tasTable.repaint();
     }
 
-    //Applies one movie frame to the hardware: controller 1 bits plus, when a Zapper is selected on a port, the frame's
+    //Applies one movie frame to the hardware: a recorded Reset / Power press first (it lands on the frame boundary,
+    //as in FCEUX / BizHawk), then both controllers' bits plus, when a Zapper is selected on a port, the frame's
     //recorded aim/trigger (which overrides the mouse for as long as the TAS Maker or movie playback is running).
-    private void applyTasInput(int v) {
-        setController1Tracked(v & 0xFF);
+    //Callers hold emulationLock.
+    private void applyTasInput(long v) {
+        if ((v & TAS_POWER_BIT) != 0) bus.hardReset();
+        else if ((v & TAS_RESET_BIT) != 0) bus.reset();
+        setController1Tracked((int) (v & 0xFF));
+        setController2Tracked((int) ((v >>> TAS_P2_SHIFT) & 0xFF));
         if (zapperAttached()) zapper.setScriptedState(tasZapperX(v), tasZapperY(v), tasZapperTrigger(v));
     }
 
@@ -1379,7 +1668,7 @@ public class NESEmulator extends JFrame implements Runnable {
     private void maybeCaptureTasCheckpoint(int executedCount) {
         if (executedCount <= 1) return; //position 1 (row 0 only) is free via bus.hardReset()
         if (tasSavestateInterval <= 0 || executedCount % tasSavestateInterval != 0) return;
-        if (tasCheckpoints.containsKey(executedCount)) return;
+        if (tasGreenzone.contains(executedCount)) return;
         while (!cpu.isAtInstructionBoundary()) {
             apu.clock();
             cpu.step(frameTraceBuffer, ppu, tracingEnabled);
@@ -1387,13 +1676,13 @@ public class NESEmulator extends JFrame implements Runnable {
             ppu.step();
             ppu.step();
         }
-        tasCheckpoints.put(executedCount, new TasCheckpoint(bus.snapshot(), displayPanel.snapshotPixels()));
+        tasGreenzone.capture(executedCount, bus, displayPanel);
     }
 
     //Drops checkpoints past newFrontier - same cutoff editFrameInput/insertTasFrames use for
     //tasValidFrontier (a checkpoint at key == newFrontier is still valid).
     private void invalidateTasCheckpointsFrom(int newFrontier) {
-        tasCheckpoints.tailMap(newFrontier, false).clear();
+        tasGreenzone.invalidateAfter(newFrontier);
     }
 
     //Captures whether controller 1 was strobed this frame, for lag-frame coloring.
@@ -1423,22 +1712,22 @@ public class NESEmulator extends JFrame implements Runnable {
     //Toggles a button box. Since a press on row `row` isn't read until frame row+1, this
     //invalidates frame row+1 onward (like FCEUX/BizHawk greenzone invalidation) without
     //deleting any frames or touching the playhead - seekToFrame handles the shrunk frontier.
-    private void editFrameInput(int row, int bit, boolean value) {
-        int bits = tasInputs.get(row);
+    private void editFrameInput(int row, long bit, boolean value) {
+        long bits = tasInputs.get(row);
         bits = value ? (bits | bit) : (bits & ~bit);
         setFrameValue(row, bits);
     }
 
     //Types one Zapper coordinate (-1 = blank / off screen) into a row.
     private void editFrameZapperCoord(int row, boolean isX, int n) {
-        int v = tasInputs.get(row);
+        long v = tasInputs.get(row);
         int x = isX ? n : tasZapperX(v);
         int y = isX ? tasZapperY(v) : n;
         setFrameValue(row, tasWithZapperAim(v, x, y));
     }
 
     //Replaces a frame's packed input value with the usual greenzone invalidation.
-    private void setFrameValue(int row, int bits) {
+    private void setFrameValue(int row, long bits) {
         if (tasInputs.get(row) == bits) return;
         tasInputs.set(row, bits);
         if (row + 1 < tasValidFrontier) {
@@ -1476,14 +1765,14 @@ public class NESEmulator extends JFrame implements Runnable {
     //pushing later frames forward, then fixes up validity/checkpoints/markers/playhead. See insertClipboardAt
     //for the copied-frames equivalent.
     private void insertBlankFramesAt(int insertPos, int count) {
-        List<Integer> blanks = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) blanks.add(0);
+        List<Long> blanks = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) blanks.add(0L);
         insertFramesAt(insertPos, blanks);
     }
 
     //Splices `frames` into tasInputs at insertPos, pushing existing frames forward. Shared by
     //blank inserts and paste-insert.
-    private void insertFramesAt(int insertPos, List<Integer> frames) {
+    private void insertFramesAt(int insertPos, List<Long> frames) {
         if (frames.isEmpty()) return;
         tasInputs.addAll(insertPos, frames);
         shiftMarkersFrom(insertPos, frames.size());
@@ -1500,6 +1789,48 @@ public class NESEmulator extends JFrame implements Runnable {
         } else {
             syncTasSelection();
         }
+    }
+
+    //Deletes every selected frame (the selection need not be contiguous), pulling later frames back to fill the
+    //gap - the inverse of insertFramesAt. Markers on deleted frames go with them; later markers shift back.
+    private void deleteSelectedTasFrames() {
+        int[] rows = tasTable.getSelectedRows().clone();
+        if (rows.length == 0) return;
+        if (blockedByPreciseTrace()) return;
+        Arrays.sort(rows);
+        if (tasTable.isEditing()) tasTable.getCellEditor().cancelCellEditing();
+
+        for (int i = rows.length - 1; i >= 0; i--) {
+            if (rows[i] < tasInputs.size()) tasInputs.remove(rows[i]);
+        }
+        //Row 0 (power-on) must always exist - deleting everything leaves one blank frame.
+        if (tasInputs.isEmpty()) tasInputs.add(0L);
+
+        if (!tasMarkers.isEmpty()) {
+            TreeMap<Integer, String> shifted = new TreeMap<>();
+            for (Map.Entry<Integer, String> entry : tasMarkers.entrySet()) {
+                int idx = Arrays.binarySearch(rows, entry.getKey());
+                if (idx >= 0) continue; //marker's frame was deleted
+                shifted.put(entry.getKey() - (-idx - 1), entry.getValue()); //minus the deleted rows before it
+            }
+            tasMarkers.clear();
+            tasMarkers.putAll(shifted);
+        }
+
+        //Row rows[0] onward now holds different content, which (like setFrameValue) invalidates everything past
+        //position rows[0]+1; the playhead also can't sit past the new end of the movie.
+        int cut = Math.min(rows[0] + 1, tasInputs.size());
+        if (cut < tasValidFrontier) tasValidFrontier = cut;
+        invalidateTasCheckpointsFrom(cut);
+        while (tasFrameStrobed.size() > cut) tasFrameStrobed.remove(tasFrameStrobed.size() - 1);
+        tasTableModel.fireTableDataChanged();
+
+        if (tasFrame > cut) {
+            seekToFrame(cut);
+        } else {
+            syncTasSelection();
+        }
+        tasTable.repaint();
     }
 
     //Shifts every marker at/after `pos` by `delta` rows so they track logical frames on splice.
@@ -1548,6 +1879,10 @@ public class NESEmulator extends JFrame implements Runnable {
         insertCountItem.addActionListener(e -> insertTasFrames());
         menu.add(insertCountItem);
 
+        JMenuItem deleteItem = new JMenuItem("Delete");
+        deleteItem.addActionListener(e -> deleteSelectedTasFrames());
+        menu.add(deleteItem);
+
         menu.addSeparator();
 
         JMenuItem addMarkerItem = new JMenuItem("Add Marker");
@@ -1563,6 +1898,12 @@ public class NESEmulator extends JFrame implements Runnable {
         JMenuItem selectBetweenMarkersItem = new JMenuItem("Select Between Markers");
         selectBetweenMarkersItem.addActionListener(e -> selectBetweenMarkers());
         menu.add(selectBetweenMarkersItem);
+
+        menu.addSeparator();
+
+        JMenuItem bruteForceItem = new JMenuItem("Brute Force Selection...");
+        bruteForceItem.addActionListener(e -> openTasBruteForceDialog());
+        menu.add(bruteForceItem);
 
         return menu;
     }
@@ -1585,7 +1926,7 @@ public class NESEmulator extends JFrame implements Runnable {
         int[] rows = tasTable.getSelectedRows().clone();
         Arrays.sort(rows);
         if (rows.length == 0) return;
-        List<Integer> copied = new ArrayList<>(rows.length);
+        List<Long> copied = new ArrayList<>(rows.length);
         for (int r : rows) copied.add(tasInputs.get(r));
         tasClipboard = copied;
     }
@@ -1658,7 +1999,7 @@ public class NESEmulator extends JFrame implements Runnable {
     }
 
     //Toggles one button across selected frames: clears if all have it set, else sets all.
-    private void toggleInputOnSelection(int bit) {
+    private void toggleInputOnSelection(long bit) {
         int[] rows = tasTable.getSelectedRows();
         if (rows.length == 0) return;
         boolean allSet = true;
@@ -1687,7 +2028,7 @@ public class NESEmulator extends JFrame implements Runnable {
             if (c.kind == TasColumnKind.FRAME) continue;
             JMenuItem item;
             if (c.isToggle()) {
-                int bit = c.bit;
+                long bit = c.bit;
                 item = new JMenuItem(c.kind == TasColumnKind.ZAPPER_TRIGGER ? "T (Zapper trigger)" : c.name);
                 item.addActionListener(e -> toggleInputOnSelection(bit));
             } else {
@@ -1698,6 +2039,427 @@ public class NESEmulator extends JFrame implements Runnable {
             menu.add(item);
         }
         menu.show(invoker, 0, invoker.getHeight());
+    }
+
+    //---- Brute Force (TAS Maker): searches every input combination over a row range for wanted RAM values ----
+    //The search itself is TasBruteForce; this is its setup dialog, the progress popup and applying the result.
+    private JDialog tasBruteDialog;
+    private JSpinner tasBruteFromSpinner;
+    private JSpinner tasBruteToSpinner;
+    private JTable tasBruteEntriesTable;
+    private javax.swing.table.DefaultTableModel tasBruteEntriesModel;
+    private JPanel tasBruteButtonsPanel;
+    private JCheckBox tasBruteDpadCheckbox;
+    private JComboBox<String> tasBruteMatchCombo;
+    private JLabel tasBruteCountLabel;
+    private JLabel tasBruteStatusLabel;
+    private static final int BRUTE_SEARCH = 0, BRUTE_EXCLUDE = 1, BRUTE_REQUIRE = 2;
+    private static final String[] BRUTE_MODE_NAMES = {"Search", "Exclude (never pressed)", "Require (always pressed)"};
+    //Button bit -> BRUTE_* mode; outlives rebuilds of the button list (which follows the port devices / columns).
+    private final Map<Long, Integer> tasBruteModes = new LinkedHashMap<>();
+    //Buttons currently offered by the dialog, in display order.
+    private final List<Long> tasBruteButtonBits = new ArrayList<>();
+
+    private void openTasBruteForceDialog() {
+        if (tasBruteDialog == null) createTasBruteForceDialog();
+        rebuildTasBruteButtons();
+        int maxRow = Math.max(0, tasInputs.size() - 1);
+        ((SpinnerNumberModel) tasBruteFromSpinner.getModel()).setMaximum(maxRow);
+        ((SpinnerNumberModel) tasBruteToSpinner.getModel()).setMaximum(maxRow);
+        useTasSelectionForBruteForce();
+        tasBruteStatusLabel.setText(" ");
+        updateTasBruteCount();
+        tasBruteDialog.pack();
+        if (!tasBruteDialog.isVisible()) tasBruteDialog.setLocationRelativeTo(tasDialog);
+        tasBruteDialog.setVisible(true);
+    }
+
+    private void createTasBruteForceDialog() {
+        tasBruteDialog = new JDialog(tasDialog, "Brute Force", false);
+        JPanel content = new JPanel();
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+
+        JPanel rangePanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        rangePanel.setBorder(BorderFactory.createTitledBorder("Frames to search"));
+        tasBruteFromSpinner = new JSpinner(new SpinnerNumberModel(0, 0, 0, 1));
+        tasBruteToSpinner = new JSpinner(new SpinnerNumberModel(0, 0, 0, 1));
+        for (JSpinner s : new JSpinner[]{tasBruteFromSpinner, tasBruteToSpinner}) {
+            ((JSpinner.DefaultEditor) s.getEditor()).getTextField().setColumns(6);
+            s.addChangeListener(e -> updateTasBruteCount());
+        }
+        JButton useSelectionButton = new JButton("Use Selection");
+        useSelectionButton.setToolTipText("Takes the range from the rows selected in the TAS Maker (right-drag on Frame to select several).");
+        useSelectionButton.addActionListener(e -> useTasSelectionForBruteForce());
+        rangePanel.add(new JLabel("From"));
+        rangePanel.add(tasBruteFromSpinner);
+        rangePanel.add(new JLabel("to"));
+        rangePanel.add(tasBruteToSpinner);
+        rangePanel.add(useSelectionButton);
+        content.add(rangePanel);
+
+        JPanel entriesPanel = new JPanel(new BorderLayout(0, 4));
+        entriesPanel.setBorder(BorderFactory.createTitledBorder("Wanted RAM values (all must match)"));
+        tasBruteEntriesModel = new javax.swing.table.DefaultTableModel(new Object[]{"Address (hex)", "Condition", "Value (hex)"}, 0);
+        tasBruteEntriesModel.addRow(new Object[]{"", TasBruteForce.Compare.EQUAL, ""});
+        tasBruteEntriesTable = new JTable(tasBruteEntriesModel);
+        //Condition column: a dropdown of = / != / > / < (unsigned compare of the RAM byte against Value).
+        JComboBox<TasBruteForce.Compare> compareCombo = new JComboBox<>(TasBruteForce.Compare.values());
+        compareCombo.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value, int index, boolean isSelected,
+                                                          boolean cellHasFocus) {
+                String text = String.valueOf(value);
+                if (value == TasBruteForce.Compare.EQUAL) text = "=   equal to";
+                else if (value == TasBruteForce.Compare.NOT_EQUAL) text = "!=  not equal to";
+                else if (value == TasBruteForce.Compare.GREATER) text = ">   greater than";
+                else if (value == TasBruteForce.Compare.LESS) text = "<   less than";
+                //index -1 is the collapsed cell, which only has room for the symbol.
+                return super.getListCellRendererComponent(list, index < 0 ? value : text, index, isSelected, cellHasFocus);
+            }
+        });
+        javax.swing.table.TableColumn compareColumn = tasBruteEntriesTable.getColumnModel().getColumn(1);
+        compareColumn.setCellEditor(new DefaultCellEditor(compareCombo));
+        DefaultTableCellRenderer compareRenderer = new DefaultTableCellRenderer();
+        compareRenderer.setHorizontalAlignment(SwingConstants.CENTER);
+        compareRenderer.setToolTipText("Click to choose: equal to, not equal to, greater than or less than.");
+        compareColumn.setCellRenderer(compareRenderer);
+        compareColumn.setPreferredWidth(60);
+        tasBruteEntriesTable.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
+        tasBruteEntriesTable.setRowHeight(20);
+        JScrollPane entriesScroll = new JScrollPane(tasBruteEntriesTable);
+        entriesScroll.setPreferredSize(new Dimension(320, 110));
+        JButton addEntryButton = new JButton("Add Entry");
+        addEntryButton.addActionListener(e -> tasBruteEntriesModel.addRow(new Object[]{"", TasBruteForce.Compare.EQUAL, ""}));
+        JButton removeEntryButton = new JButton("Remove Entry");
+        removeEntryButton.addActionListener(e -> {
+            if (tasBruteEntriesTable.isEditing()) tasBruteEntriesTable.getCellEditor().cancelCellEditing();
+            int row = tasBruteEntriesTable.getSelectedRow();
+            if (row < 0) row = tasBruteEntriesModel.getRowCount() - 1;
+            if (row >= 0) tasBruteEntriesModel.removeRow(row);
+        });
+        JPanel entryButtons = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
+        entryButtons.add(addEntryButton);
+        entryButtons.add(removeEntryButton);
+        entriesPanel.add(entriesScroll, BorderLayout.CENTER);
+        entriesPanel.add(entryButtons, BorderLayout.SOUTH);
+        content.add(entriesPanel);
+
+        tasBruteButtonsPanel = new JPanel(new GridBagLayout());
+        tasBruteButtonsPanel.setBorder(BorderFactory.createTitledBorder("Buttons"));
+        content.add(tasBruteButtonsPanel);
+
+        JPanel optionsPanel = new JPanel(new GridLayout(0, 1, 0, 2));
+        optionsPanel.setBorder(BorderFactory.createTitledBorder("Options"));
+        tasBruteDpadCheckbox = new JCheckBox("Skip Up+Down / Left+Right together", !allowDpadConflicts);
+        tasBruteDpadCheckbox.addActionListener(e -> updateTasBruteCount());
+        optionsPanel.add(tasBruteDpadCheckbox);
+        JPanel matchPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
+        tasBruteMatchCombo = new JComboBox<>(new String[]{"after the last frame of the range", "on any frame of the range"});
+        matchPanel.add(new JLabel("Values must match"));
+        matchPanel.add(tasBruteMatchCombo);
+        optionsPanel.add(matchPanel);
+        content.add(optionsPanel);
+
+        JPanel bottomPanel = new JPanel(new BorderLayout(8, 2));
+        tasBruteCountLabel = new JLabel(" ");
+        tasBruteStatusLabel = new JLabel(" ");
+        JButton startButton = new JButton("Start Search");
+        startButton.addActionListener(e -> startTasBruteForce());
+        JPanel labels = new JPanel(new GridLayout(0, 1));
+        labels.add(tasBruteCountLabel);
+        labels.add(tasBruteStatusLabel);
+        bottomPanel.add(labels, BorderLayout.CENTER);
+        bottomPanel.add(startButton, BorderLayout.EAST);
+        content.add(bottomPanel);
+
+        for (Component c : content.getComponents()) ((JComponent) c).setAlignmentX(Component.LEFT_ALIGNMENT);
+        tasBruteDialog.setContentPane(content);
+    }
+
+    //One "name + mode" pair per searchable button: controller 1 unless a Zapper is on port 1, plus controller 2
+    //while its columns are shown (excluded by default so it doesn't square the search). Everything else in a row -
+    //Zapper aim/trigger, Reset/Power, a hidden controller 2 - is left exactly as it is.
+    private void rebuildTasBruteButtons() {
+        if (tasBruteButtonsPanel == null) return;
+        tasBruteButtonsPanel.removeAll();
+        tasBruteButtonBits.clear();
+        List<String> names = new ArrayList<>();
+        if (!bus.isZapperOnPort(1)) {
+            for (int i = 0; i < BUTTON_NAMES.length; i++) {
+                tasBruteButtonBits.add((long) BUTTON_BITS[i]);
+                names.add(BUTTON_NAMES[i]);
+                tasBruteModes.putIfAbsent((long) BUTTON_BITS[i], BRUTE_SEARCH);
+            }
+        }
+        if (tasShowPort2 && !bus.isZapperOnPort(2)) {
+            for (int i = 0; i < BUTTON_NAMES.length; i++) {
+                long bit = (long) BUTTON_BITS[i] << TAS_P2_SHIFT;
+                tasBruteButtonBits.add(bit);
+                names.add("P2 " + BUTTON_NAMES[i]);
+                tasBruteModes.putIfAbsent(bit, BRUTE_EXCLUDE);
+            }
+        }
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(2, 6, 2, 6);
+        gbc.anchor = GridBagConstraints.WEST;
+        for (int i = 0; i < tasBruteButtonBits.size(); i++) {
+            long bit = tasBruteButtonBits.get(i);
+            JComboBox<String> combo = new JComboBox<>(BRUTE_MODE_NAMES);
+            combo.setSelectedIndex(tasBruteModes.get(bit));
+            combo.addActionListener(e -> {
+                tasBruteModes.put(bit, combo.getSelectedIndex());
+                updateTasBruteCount();
+            });
+            gbc.gridy = i;
+            gbc.gridx = 0;
+            tasBruteButtonsPanel.add(new JLabel(names.get(i)), gbc);
+            gbc.gridx = 1;
+            tasBruteButtonsPanel.add(combo, gbc);
+        }
+        if (tasBruteButtonBits.isEmpty()) tasBruteButtonsPanel.add(new JLabel("No controller is plugged in."), gbc);
+        tasBruteButtonsPanel.revalidate();
+        tasBruteButtonsPanel.repaint();
+    }
+
+    private void useTasSelectionForBruteForce() {
+        int[] rows = tasTable.getSelectedRows();
+        if (rows.length == 0) return;
+        int min = rows[0], max = rows[0];
+        for (int r : rows) { min = Math.min(min, r); max = Math.max(max, r); }
+        tasBruteFromSpinner.setValue(min);
+        tasBruteToSpinner.setValue(max);
+    }
+
+    //Per-frame candidates from the current button modes.
+    private long[] tasBruteChoices() {
+        List<Long> free = new ArrayList<>();
+        long required = 0;
+        for (long bit : tasBruteButtonBits) {
+            int mode = tasBruteModes.get(bit);
+            if (mode == BRUTE_SEARCH) free.add(bit);
+            else if (mode == BRUTE_REQUIRE) required |= bit;
+        }
+        long[] freeBits = new long[free.size()];
+        for (int i = 0; i < freeBits.length; i++) freeBits[i] = free.get(i);
+        return TasBruteForce.buildChoices(freeBits, required, !tasBruteDpadCheckbox.isSelected(), TAS_P2_SHIFT);
+    }
+
+    private static String formatBruteCount(java.math.BigInteger n) {
+        if (n.bitLength() <= 62) return String.format("%,d", n.longValue());
+        String s = n.toString();
+        return s.charAt(0) + "." + s.substring(1, 3) + " x 10^" + (s.length() - 1);
+    }
+
+    private void updateTasBruteCount() {
+        if (tasBruteCountLabel == null) return;
+        int from = (Integer) tasBruteFromSpinner.getValue(), to = (Integer) tasBruteToSpinner.getValue();
+        if (to < from) {
+            tasBruteCountLabel.setText("The range ends before it starts.");
+            return;
+        }
+        int perFrame = tasBruteChoices().length;
+        int frames = to - from + 1;
+        tasBruteCountLabel.setText("Combinations to check: " + formatBruteCount(TasBruteForce.combinationCount(perFrame, frames))
+                + "  (" + perFrame + " per frame, " + frames + (frames == 1 ? " frame)" : " frames)"));
+    }
+
+    //Reads the entries table; null (after telling the user) if it has a bad row or no entries at all.
+    private List<TasBruteForce.Entry> parseTasBruteEntries() {
+        if (tasBruteEntriesTable.isEditing()) tasBruteEntriesTable.getCellEditor().stopCellEditing();
+        List<TasBruteForce.Entry> entries = new ArrayList<>();
+        for (int r = 0; r < tasBruteEntriesModel.getRowCount(); r++) {
+            String addrText = String.valueOf(tasBruteEntriesModel.getValueAt(r, 0)).trim();
+            String valueText = String.valueOf(tasBruteEntriesModel.getValueAt(r, 2)).trim();
+            if (addrText.isEmpty() && valueText.isEmpty()) continue;
+            Object compareCell = tasBruteEntriesModel.getValueAt(r, 1);
+            TasBruteForce.Compare compare = compareCell instanceof TasBruteForce.Compare
+                    ? (TasBruteForce.Compare) compareCell : TasBruteForce.Compare.EQUAL;
+            try {
+                int address = Integer.parseInt(addrText.replace("$", "").replace("0x", ""), 16);
+                int value = Integer.parseInt(valueText.replace("$", "").replace("0x", ""), 16);
+                if (address < 0 || address > 0xFFFF || value < 0 || value > 0xFF) throw new NumberFormatException();
+                //"> FF" and "< 00" can never be true for a byte - say so rather than search for nothing.
+                if ((compare == TasBruteForce.Compare.GREATER && value == 0xFF) || (compare == TasBruteForce.Compare.LESS && value == 0)) {
+                    JOptionPane.showMessageDialog(tasBruteDialog, "Entry " + (r + 1) + " can never match: a RAM byte is never "
+                            + (value == 0 ? "less than 00." : "greater than FF."), "Invalid Entry", JOptionPane.WARNING_MESSAGE);
+                    return null;
+                }
+                entries.add(new TasBruteForce.Entry(address, value, compare));
+            } catch (NumberFormatException ex) {
+                JOptionPane.showMessageDialog(tasBruteDialog, "Entry " + (r + 1) + " needs a hex address (0000-FFFF) and a hex value (00-FF).",
+                        "Invalid Entry", JOptionPane.WARNING_MESSAGE);
+                return null;
+            }
+        }
+        if (entries.isEmpty()) {
+            JOptionPane.showMessageDialog(tasBruteDialog, "Add at least one entry (a RAM address and the value it should have).",
+                    "No Entries", JOptionPane.WARNING_MESSAGE);
+            return null;
+        }
+        return entries;
+    }
+
+    private void startTasBruteForce() {
+        if (!tasActive || !requireRom() || blockedByPreciseTrace()) return;
+        List<TasBruteForce.Entry> entries = parseTasBruteEntries();
+        if (entries == null) return;
+        int from = (Integer) tasBruteFromSpinner.getValue(), to = (Integer) tasBruteToSpinner.getValue();
+        if (to < from || to >= tasInputs.size()) {
+            JOptionPane.showMessageDialog(tasBruteDialog, "Pick a frame range inside the movie (0-" + (tasInputs.size() - 1) + ").",
+                    "Invalid Range", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        long[] choices = tasBruteChoices();
+        if (choices.length == 0) {
+            JOptionPane.showMessageDialog(tasBruteDialog, "The required buttons hold opposite D-pad directions, which is being skipped - "
+                    + "there is nothing to try.", "Nothing To Search", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        long controlMask = 0;
+        for (long bit : tasBruteButtonBits) controlMask |= bit;
+
+        setTasPlaying(false);
+        if (tasTable.isEditing()) tasTable.getCellEditor().cancelCellEditing();
+        tasBruteStatusLabel.setText(" ");
+
+        //Start from the nearest still-valid greenzone checkpoint at/before the range (else power-on); rows between
+        //it and the range are replayed as they are.
+        int originalFrame = tasFrame;
+        Integer checkpointKey = tasGreenzone.floorKey(Math.min(from + 1, tasValidFrontier));
+        TasGreenzone.Checkpoint baseCheckpoint = checkpointKey != null ? tasGreenzone.get(checkpointKey) : null;
+        int baseCount = checkpointKey != null ? checkpointKey : 1;
+        long[] prefixRows = new long[from + 1 - baseCount];
+        for (int i = 0; i < prefixRows.length; i++) prefixRows[i] = tasInputs.get(baseCount - 1 + i);
+        long[] rangeRows = new long[to - from + 1];
+        for (int i = 0; i < rangeRows.length; i++) rangeRows[i] = tasInputs.get(from + i);
+
+        boolean capturePixels = zapperAttached(); //only the Zapper's light sensor reads the framebuffer back
+        TasBruteForce.Machine machine = new TasBruteForce.Machine() {
+            @Override public void restoreBase() {
+                if (baseCheckpoint != null) {
+                    baseCheckpoint.restore(bus, displayPanel);
+                } else {
+                    bus.hardReset();
+                }
+            }
+            @Override public void applyInput(long row) { applyTasInput(row); }
+            @Override public int[] snapshotPixels() { return capturePixels ? displayPanel.snapshotPixels() : null; }
+            @Override public void restorePixels(int[] pixels) { displayPanel.restorePixels(pixels); }
+        };
+        TasBruteForce search = new TasBruteForce(cpu, ppu, apu, bus, machine, emulationLock, baseCount, prefixRows, rangeRows,
+                controlMask, choices, entries, tasBruteMatchCombo.getSelectedIndex() == 1, tasSavestateInterval);
+
+        audioPlayer.setMuted(true);
+        boolean found = runTasBruteForceWithProgress(search);
+
+        //The search leaves the machine wherever its last attempt ended; put it back on the movie's timeline.
+        synchronized (emulationLock) {
+            machine.restoreBase();
+        }
+        tasFrame = baseCount;
+        if (found) {
+            long[] result = search.resultRows();
+            for (int i = 0; i < result.length; i++) tasInputs.set(from + i, result[i]);
+            if (from + 1 < tasValidFrontier) {
+                tasValidFrontier = from + 1;
+                invalidateTasCheckpointsFrom(tasValidFrontier);
+            }
+            //Show the frame the values matched on (the row after the last searched one, at the latest).
+            int target = search.resultFrameCount();
+            while (tasInputs.size() < target) tasInputs.add(0L);
+            tasTableModel.fireTableDataChanged();
+            seekToFrame(target);
+            tasBruteStatusLabel.setText("Match found after " + formatBruteCount(java.math.BigInteger.valueOf(search.checkedCount()))
+                    + " combinations - frames " + from + "-" + to + " updated.");
+        } else {
+            seekToFrame(originalFrame);
+            tasBruteStatusLabel.setText(search.isCancelled() ? "Search cancelled." : "No results found.");
+        }
+        renderFrameWithOverlay();
+        syncTasSelection();
+        tasTable.repaint();
+    }
+
+    //Runs the search on its own thread behind a modal progress popup (modal so nothing else can touch the machine
+    //meanwhile). The bar is "combinations checked out of all of them", so it only fills when nothing matched;
+    //closing the popup cancels. Returns once the search thread has stopped; true if it found a match.
+    private boolean runTasBruteForceWithProgress(TasBruteForce search) {
+        java.math.BigInteger total = search.totalCombinations();
+        double totalAsDouble = total.doubleValue();
+        String totalText = formatBruteCount(total);
+
+        JDialog progressDialog = new JDialog(tasBruteDialog, "Brute Force - Searching", true);
+        JProgressBar bar = new JProgressBar(0, 10000);
+        bar.setStringPainted(true);
+        bar.setPreferredSize(new Dimension(380, 24));
+        JLabel countLabel = new JLabel("Checked 0 of " + totalText + " combinations");
+        JLabel rateLabel = new JLabel(" ");
+        JButton cancelButton = new JButton("Cancel");
+        Runnable requestCancel = () -> {
+            search.cancel();
+            cancelButton.setEnabled(false);
+            rateLabel.setText("Stopping...");
+        };
+        cancelButton.addActionListener(e -> requestCancel.run());
+        //Closing only asks the search to stop; the popup goes away once the thread has actually let go of the machine.
+        progressDialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        progressDialog.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosing(java.awt.event.WindowEvent e) { requestCancel.run(); }
+        });
+
+        JPanel panel = new JPanel(new GridLayout(0, 1, 0, 6));
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        panel.add(countLabel);
+        panel.add(bar);
+        panel.add(rateLabel);
+        JPanel cancelPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        cancelPanel.add(cancelButton);
+        panel.add(cancelPanel);
+        progressDialog.setContentPane(panel);
+        progressDialog.pack();
+        progressDialog.setLocationRelativeTo(tasBruteDialog);
+
+        long startNanos = System.nanoTime();
+        Runnable refresh = () -> {
+            long checked = search.checkedCount();
+            bar.setValue((int) Math.min(10000, checked / totalAsDouble * 10000));
+            countLabel.setText("Checked " + String.format("%,d", checked) + " of " + totalText + " combinations");
+            double seconds = (System.nanoTime() - startNanos) / 1e9;
+            if (!search.isCancelled() && seconds > 0.5) rateLabel.setText(String.format("%,.0f combinations per second", checked / seconds));
+        };
+        javax.swing.Timer refreshTimer = new javax.swing.Timer(100, e -> refresh.run());
+
+        boolean[] found = {false};
+        Throwable[] failure = {null};
+        Thread worker = new Thread(() -> {
+            try {
+                found[0] = search.run();
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+            SwingUtilities.invokeLater(() -> {
+                refreshTimer.stop();
+                if (failure[0] != null) {
+                    failure[0].printStackTrace();
+                    JOptionPane.showMessageDialog(progressDialog, "The search stopped with an error: " + failure[0],
+                            "Brute Force", JOptionPane.ERROR_MESSAGE);
+                } else if (!found[0] && !search.isCancelled()) {
+                    refresh.run();
+                    bar.setValue(bar.getMaximum());
+                    rateLabel.setText("Finished.");
+                    cancelButton.setEnabled(false);
+                    JOptionPane.showMessageDialog(progressDialog, "No results found.\n\nNone of the " + totalText
+                            + " input combinations produced the wanted values.", "Brute Force", JOptionPane.INFORMATION_MESSAGE);
+                }
+                progressDialog.dispose();
+            });
+        }, "TAS-BruteForce");
+        worker.setDaemon(true);
+        refreshTimer.start();
+        worker.start();
+        progressDialog.setVisible(true); //blocks (events keep flowing) until the worker's completion disposes it
+        return found[0];
     }
 
     //Lists every marker; double-click fast-travels the playhead to it.
@@ -1737,12 +2499,13 @@ public class NESEmulator extends JFrame implements Runnable {
     //Saves just the movie (per-frame controller bitmasks), one decimal value per line.
     //No savestate info is persisted - loading always replays from power-on.
     private void saveTas() {
-        JFileChooser fileChooser = new JFileChooser();
+        JFileChooser fileChooser = inLastDir(new JFileChooser(), "movie");
         fileChooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("TAS files (*.tas)", "tas"));
         int option = fileChooser.showSaveDialog(tasDialog);
         if (option != JFileChooser.APPROVE_OPTION) return;
 
         File selectedFile = fileChooser.getSelectedFile();
+        rememberDir("movie", selectedFile);
         if (!selectedFile.getName().contains(".")) {
             selectedFile = new File(selectedFile.getParentFile(), selectedFile.getName() + ".tas");
         }
@@ -1750,16 +2513,18 @@ public class NESEmulator extends JFrame implements Runnable {
             //Port devices ride along so a Zapper movie replays with the Zapper on the same port.
             writer.println("#port1=" + (bus.isZapperOnPort(1) ? "Zapper" : "Controller"));
             writer.println("#port2=" + (bus.isZapperOnPort(2) ? "Zapper" : "Controller"));
-            for (int bits : tasInputs) writer.println(bits);
+            for (long bits : tasInputs) writer.println(bits);
         } catch (java.io.IOException ex) {
             JOptionPane.showMessageDialog(tasDialog, "Failed to save TAS: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
         }
     }
 
-    //Parsed .tas file: one packed input per line, with optional "#port1=Zapper"-style header lines
-    //(absent in files saved before Zapper support - those keep whatever ports are currently selected).
+    //A movie ready for the TAS Maker / Play Movie. Either this emulator's own .tas (one packed input per line, with
+    //optional "#port1=Zapper"-style header lines - absent in files saved before Zapper support, which keep whatever
+    //ports are currently selected), or an FCEUX / BizHawk movie converted by MovieImporter.
     private static final class TasFile {
-        final List<Integer> inputs = new ArrayList<>();
+        final List<Long> inputs = new ArrayList<>();
+        final TreeMap<Integer, String> markers = new TreeMap<>(); //row -> label (BizHawk .tasproj only)
         Boolean zapperPort1 = null;
         Boolean zapperPort2 = null;
     }
@@ -1777,33 +2542,88 @@ public class NESEmulator extends JFrame implements Runnable {
                     else if (lower.startsWith("port2=")) result.zapperPort2 = lower.endsWith("zapper");
                     continue;
                 }
-                result.inputs.add(Integer.parseInt(line));
+                result.inputs.add(Long.parseLong(line));
             }
         }
         return result;
     }
 
-    private void applyTasFilePorts(TasFile file) {
-        if (file.zapperPort1 != null) setPortDevice(1, file.zapperPort1);
-        if (file.zapperPort2 != null) setPortDevice(2, file.zapperPort2);
+    //File chooser for every movie the TAS Maker and Play Movie can open: native .tas plus FCEUX and BizHawk movies.
+    private static JFileChooser createMovieOpenChooser() {
+        JFileChooser fileChooser = new JFileChooser();
+        javax.swing.filechooser.FileNameExtensionFilter all = new javax.swing.filechooser.FileNameExtensionFilter(
+                "All supported movies (*.tas, *.fm2, *.fm3, *.bk2, *.tasproj)", "tas", "fm2", "fm3", "bk2", "tasproj");
+        fileChooser.addChoosableFileFilter(all);
+        fileChooser.addChoosableFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("TAS files (*.tas)", "tas"));
+        fileChooser.addChoosableFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("FCEUX movies (*.fm2, *.fm3)", "fm2", "fm3"));
+        fileChooser.addChoosableFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("BizHawk movies (*.bk2, *.tasproj)", "bk2", "tasproj"));
+        fileChooser.setFileFilter(all);
+        return fileChooser;
     }
 
-    //Loads a movie saved by saveTas, replacing tasInputs and restarting from power-on.
+    //Reads a .tas, or converts an FCEUX / BizHawk movie (by extension) to the same row format. Returns null - after
+    //telling the user why - if the file can't be used or they back out at the import warnings.
+    private TasFile openMovieFile(File file, Component parent) {
+        try {
+            if (!MovieImporter.isForeignMovie(file)) return readTasFile(file);
+
+            MovieImporter.Movie movie = MovieImporter.read(file);
+            List<String> warnings = new ArrayList<>(movie.warnings);
+            String romLabel = movie.romName != null && !movie.romName.isEmpty() ? " (\"" + movie.romName + "\")" : "";
+            boolean romMismatch = false;
+            if (movie.romMd5Base64 != null && !RomMd5Base64.isEmpty()) romMismatch = !movie.romMd5Base64.equals(RomMd5Base64);
+            //BizHawk has hashed NES ROMs both with and without the iNES header over the years.
+            if (movie.romSha1 != null && !"null".equals(SHA1)) romMismatch = !movie.romSha1.equals(SHA1) && !movie.romSha1.equals(RomSha1NoHeader);
+            if (romMismatch) {
+                warnings.add("The movie was recorded with a different ROM" + romLabel + " than the one that is loaded; it may desync.");
+            }
+            if (!warnings.isEmpty()) {
+                StringBuilder message = new StringBuilder("Importing this " + movie.format + " movie:\n\n");
+                for (String warning : warnings) message.append("  - ").append(warning).append('\n');
+                message.append("\nImport it anyway?");
+                int choice = JOptionPane.showConfirmDialog(parent, message.toString(), "Import " + movie.format + " movie",
+                        JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (choice != JOptionPane.OK_OPTION) return null;
+            }
+
+            TasFile result = new TasFile();
+            result.inputs.addAll(movie.rows());
+            result.markers.putAll(movie.rowMarkers());
+            //A foreign movie states both ports' devices outright, so it always overrides the current selection.
+            result.zapperPort1 = movie.zapperPort1;
+            result.zapperPort2 = movie.zapperPort2;
+            return result;
+        } catch (java.io.IOException | NumberFormatException ex) {
+            JOptionPane.showMessageDialog(parent, "Failed to load movie: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+            return null;
+        }
+    }
+
+    private void applyTasFilePorts(TasFile file) {
+        portChangeFromMovie = true;
+        try {
+            if (file.zapperPort1 != null) setPortDevice(1, file.zapperPort1);
+            if (file.zapperPort2 != null) setPortDevice(2, file.zapperPort2);
+        } finally {
+            portChangeFromMovie = false;
+        }
+    }
+
+    //Loads a movie - one saved by saveTas, or an FCEUX / BizHawk movie (.fm2, .fm3, .bk2, .tasproj) - replacing
+    //tasInputs and restarting from power-on.
     private void loadTas() {
         if (blockedByPreciseTrace()) return;
-        JFileChooser fileChooser = new JFileChooser();
-        fileChooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("TAS files (*.tas)", "tas"));
+        JFileChooser fileChooser = inLastDir(createMovieOpenChooser(), "movie");
         int option = fileChooser.showOpenDialog(tasDialog);
         if (option != JFileChooser.APPROVE_OPTION) return;
+        rememberDir("movie", fileChooser.getSelectedFile());
+        loadTasFile(fileChooser.getSelectedFile());
+    }
 
-        TasFile file;
-        try {
-            file = readTasFile(fileChooser.getSelectedFile());
-        } catch (java.io.IOException | NumberFormatException ex) {
-            JOptionPane.showMessageDialog(tasDialog, "Failed to load TAS: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
-        List<Integer> loaded = file.inputs;
+    private void loadTasFile(File selectedFile) {
+        TasFile file = openMovieFile(selectedFile, tasDialog);
+        if (file == null) return;
+        List<Long> loaded = file.inputs;
 
         setTasPlaying(false);
         applyTasFilePorts(file);
@@ -1811,40 +2631,58 @@ public class NESEmulator extends JFrame implements Runnable {
         tasInputs.addAll(loaded);
         //Row 0 (hardware's pre-execution power-on state) must always exist - see openTasMaker().
         //Guards a file saved before row 0 was included, or an empty one.
-        if (tasInputs.isEmpty()) tasInputs.add(0);
+        if (tasInputs.isEmpty()) tasInputs.add(0L);
         tasFrameStrobed.clear();
         tasFrameStrobed.add(false); //row 0 is never polled - nothing has booted yet
         tasValidFrontier = 1;
         tasFrame = 1;
-        tasCheckpoints.clear();
+        tasGreenzone.clear();
         tasMarkers.clear();
+        tasMarkers.putAll(file.markers);
+        //Reveal the optional columns the movie actually uses, so no input is playing back unseen.
+        boolean usesPort2 = false, usesCommands = false;
+        for (long v : tasInputs) {
+            if ((v & MovieImporter.P2_MASK) != 0) usesPort2 = true;
+            if ((v & (TAS_RESET_BIT | TAS_POWER_BIT)) != 0) usesCommands = true;
+        }
+        setTasOptionalColumns(tasShowPort2 || usesPort2, tasShowCommands || usesCommands);
         synchronized (emulationLock) {
             bus.hardReset();
         }
         renderFrameWithOverlay();
         tasTableModel.fireTableDataChanged();
         syncTasSelection();
+        settings.addRecent(RECENT_MOVIES, recentEntry(selectedFile));
+        rebuildRecentMenus();
     }
 
-    //Emulation menu "Play Movie...": plays a saved .tas file back in real time, as if you'd
-    //opened the TAS editor, seeked to frame 0, and hit Play - but without opening the editor.
+    //Shows / hides the controller 2 and Reset / Power timeline columns (hidden inputs still play back).
+    private void setTasOptionalColumns(boolean showPort2, boolean showCommands) {
+        if (tasShowPort2Checkbox != null) tasShowPort2Checkbox.setSelected(showPort2);
+        if (tasShowCommandsCheckbox != null) tasShowCommandsCheckbox.setSelected(showCommands);
+        if (showPort2 == tasShowPort2 && showCommands == tasShowCommands) return;
+        tasShowPort2 = showPort2;
+        tasShowCommands = showCommands;
+        rebuildTasColumns();
+    }
+
+    //Emulation menu "Play Movie...": plays a movie back in real time - a saved .tas, or an FCEUX / BizHawk movie -
+    //as if you'd opened the TAS editor, seeked to frame 0, and hit Play - but without opening the editor.
     private void playMovie() {
         if (blockedByPreciseTrace()) return;
         if (!requireRom()) return;
-        JFileChooser fileChooser = new JFileChooser();
-        fileChooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("TAS files (*.tas)", "tas"));
+        JFileChooser fileChooser = inLastDir(createMovieOpenChooser(), "movie");
         int option = fileChooser.showOpenDialog(this);
         if (option != JFileChooser.APPROVE_OPTION) return;
+        rememberDir("movie", fileChooser.getSelectedFile());
+        playMovieFile(fileChooser.getSelectedFile());
+    }
 
-        TasFile file;
-        try {
-            file = readTasFile(fileChooser.getSelectedFile());
-        } catch (java.io.IOException | NumberFormatException ex) {
-            JOptionPane.showMessageDialog(this, "Failed to load movie: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
-        List<Integer> loaded = file.inputs;
-        if (loaded.isEmpty()) loaded.add(0); //row 0 (hardware's pre-execution power-on state)
+    private void playMovieFile(File selectedFile) {
+        TasFile file = openMovieFile(selectedFile, this);
+        if (file == null) return;
+        List<Long> loaded = file.inputs;
+        if (loaded.isEmpty()) loaded.add(0L); //row 0 (hardware's pre-execution power-on state)
         applyTasFilePorts(file);
 
         r08Data = null; //movie and r08 playback are mutually exclusive
@@ -1854,6 +2692,8 @@ public class NESEmulator extends JFrame implements Runnable {
         playMovieInputs = loaded;
         playMovieFrame = 1;
         renderFrameWithOverlay();
+        settings.addRecent(RECENT_MOVIES, recentEntry(selectedFile));
+        rebuildRecentMenus();
     }
 
     //Emulation menu "Play .r08 File...": opens the options dialog (ACE Mode / Transition), whose
@@ -1890,24 +2730,35 @@ public class NESEmulator extends JFrame implements Runnable {
         r08Dialog.setVisible(true);
     }
 
+    //Reads an .r08, or returns null after telling the user why it can't be used.
+    private byte[] readR08File(File file, Component parent) {
+        byte[] data;
+        try {
+            data = java.nio.file.Files.readAllBytes(file.toPath());
+        } catch (java.io.IOException ex) {
+            JOptionPane.showMessageDialog(parent, "Failed to load .r08 file: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+            return null;
+        }
+        if (data.length < 2) {
+            JOptionPane.showMessageDialog(parent, "File is too short to contain any (P1, P2) input pairs.", "Error", JOptionPane.ERROR_MESSAGE);
+            return null;
+        }
+        return data;
+    }
+
+    //"Load .r08 File..." in the options dialog: plays the chosen file with whatever the dialog currently says -
+    //even if the file is in the recent list with different options (which this then replaces).
     private void loadR08File() {
         if (!requireRom()) return;
-        JFileChooser fileChooser = new JFileChooser();
+        JFileChooser fileChooser = inLastDir(new JFileChooser(), "r08");
         fileChooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(".r08 replay files (*.r08)", "r08"));
         int option = fileChooser.showOpenDialog(r08Dialog);
         if (option != JFileChooser.APPROVE_OPTION) return;
+        File selectedFile = fileChooser.getSelectedFile();
+        rememberDir("r08", selectedFile);
 
-        byte[] data;
-        try {
-            data = java.nio.file.Files.readAllBytes(fileChooser.getSelectedFile().toPath());
-        } catch (java.io.IOException ex) {
-            JOptionPane.showMessageDialog(r08Dialog, "Failed to load .r08 file: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
-        if (data.length < 2) {
-            JOptionPane.showMessageDialog(r08Dialog, "File is too short to contain any (P1, P2) input pairs.", "Error", JOptionPane.ERROR_MESSAGE);
-            return;
-        }
+        byte[] data = readR08File(selectedFile, r08Dialog);
+        if (data == null) return;
 
         boolean transitionEnabled = r08TransitionCheckbox.isSelected();
         int transitionFrame = 0;
@@ -1920,6 +2771,12 @@ public class NESEmulator extends JFrame implements Runnable {
             }
         }
 
+        startR08Playback(selectedFile, data, r08AceModeCheckbox.isSelected(), transitionEnabled, transitionFrame);
+        r08Dialog.setVisible(false);
+    }
+
+    //Starts .r08 playback from power-on and records the file, with these options, at the top of the recent list.
+    private void startR08Playback(File file, byte[] data, boolean aceMode, boolean transitionEnabled, int transitionFrame) {
         playMovieInputs = null; //movie and r08 playback are mutually exclusive
         synchronized (emulationLock) {
             bus.hardReset();
@@ -1929,11 +2786,14 @@ public class NESEmulator extends JFrame implements Runnable {
         r08FrameCount = 0;
         r08StrobedThisFrame = false;
         converting = false;
-        r08AceMode = r08AceModeCheckbox.isSelected();
+        r08AceMode = aceMode;
         r08TransitionEnabled = transitionEnabled;
         r08TransitionFrame = transitionFrame;
         renderFrameWithOverlay();
-        r08Dialog.setVisible(false);
+
+        settings.addRecent(RECENT_R08, recentEntry(file)
+                .with("ace", aceMode).with("transition", transitionEnabled).with("transitionFrame", transitionFrame));
+        rebuildRecentMenus();
     }
 
     private void openR08ToMovieDialog() {
@@ -1976,6 +2836,8 @@ public class NESEmulator extends JFrame implements Runnable {
             panel.add(Box.createVerticalStrut(10));
             panel.add(loadButton);
 
+            formatBox.setSelectedItem(settings.getString("r08.convertFormat", "Bizhawk")); //also shows the FCEUX warning
+
             r08ConvertDialog.add(panel, BorderLayout.CENTER);
             r08ConvertDialog.pack();
             r08ConvertDialog.setLocationRelativeTo(this);
@@ -1985,10 +2847,12 @@ public class NESEmulator extends JFrame implements Runnable {
 
     private void loadR08File2() {
         if (!requireRom()) return;
-        JFileChooser fileChooser = new JFileChooser();
+        JFileChooser fileChooser = inLastDir(new JFileChooser(), "r08");
         fileChooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(".r08 replay files (*.r08)", "r08"));
-        int option = fileChooser.showOpenDialog(r08Dialog);
+        int option = fileChooser.showOpenDialog(r08ConvertDialog);
         if (option != JFileChooser.APPROVE_OPTION) return;
+        rememberDir("r08", fileChooser.getSelectedFile());
+        settings.set("r08.convertFormat", String.valueOf(formatBox.getSelectedItem()));
 
         byte[] data;
         try {
@@ -2034,7 +2898,12 @@ public class NESEmulator extends JFrame implements Runnable {
         r08ConvertDialog.setVisible(false);
         inputlog.replace(0, inputlog.length(), "");
         //BizHawk splits the LogKey on '#', so there must be no space before the first '#'.
-        if (formatBizhawk) inputlog.append("[Input]\r\nLogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|\r\n");
+        if (formatBizhawk) {
+            inputlog.append("[Input]\r\nLogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|\r\n");
+            //BizHawk boots a game one frame later than this emulator (see MovieImporter.BIZHAWK_FRAME_OFFSET),
+            //so its log starts with one extra blank frame - like the two generateFm2File() writes for FCEUX.
+            for (int i = 0; i < -MovieImporter.BIZHAWK_FRAME_OFFSET; i++) inputlog.append(movieInputLine(0, 0));
+        }
     }
 
     //Bus.onControllerStrobe callback: fires on every $4016 strobe rising edge, mid-frame, on whichever thread is
@@ -2235,6 +3104,7 @@ public class NESEmulator extends JFrame implements Runnable {
                 playMovieInputs = null;
                 zapper.endScripted();
                 setController1Tracked(controller1Bits | queuedInputBits);
+                setController2Tracked(0);
             }
         } else if (r08Data != null) {
             int pairCount = r08Data.length / 2;
@@ -2271,28 +3141,25 @@ public class NESEmulator extends JFrame implements Runnable {
         }
     }
 
-    //Scans for bytes changed since the last scan and fires targeted cell updates.
-    //Runs on the emulation thread; updates are marshalled to the EDT.
+    //Scans the bytes in the visible rows for changes since the last scan and fires one
+    //row-range update when any differ. Runs on the emulation thread; the event is marshalled
+    //to the EDT. Scanning all 64KB and firing per-cell events made the game crawl.
     private void scanMemoryForChanges() {
-        List<Integer> changedAddresses = null;
-        for (int addr = 0; addr <= 0xFFFF; addr++) {
+        int firstRow = memoryVisibleFirstRow, lastRow = memoryVisibleLastRow;
+        if (lastRow < firstRow) return;
+        int changedFirst = -1, changedLast = -1;
+        for (int addr = firstRow * 16, end = lastRow * 16 + 15; addr <= end; addr++) {
             int val = bus.debugRead(addr) & 0xFF;
             if (memorySnapshot[addr] != val) {
                 memorySnapshot[addr] = val;
-                if (changedAddresses == null) changedAddresses = new ArrayList<>();
-                changedAddresses.add(addr);
+                int row = addr >> 4;
+                if (changedFirst < 0) changedFirst = row;
+                changedLast = row;
             }
         }
-        if (changedAddresses != null) {
-            List<Integer> finalChanged = changedAddresses;
-            SwingUtilities.invokeLater(() -> {
-                for (int addr : finalChanged) {
-                    int row = addr / 16;
-                    int col = (addr % 16) + 1;
-                    memoryTableModel.fireTableCellUpdated(row, col);
-                    memoryTableModel.fireTableCellUpdated(row, 17);
-                }
-            });
+        if (changedFirst >= 0) {
+            int f = changedFirst, l = changedLast;
+            SwingUtilities.invokeLater(() -> memoryTableModel.fireTableRowsUpdated(f, l));
         }
     }
 
@@ -2318,18 +3185,22 @@ public class NESEmulator extends JFrame implements Runnable {
 
         traceToggleButton = new JButton("Start Trace");
         traceToggleButton.addActionListener(e -> {
-            tracingEnabled = !tracingEnabled;
-            traceToggleButton.setText(tracingEnabled ? "End Trace" : "Start Trace");
-            if (tracingEnabled) {
-                try {
-                    traceFileWriter = new java.io.PrintWriter(new java.io.FileWriter("trace_log.txt", false));
-                } catch (java.io.IOException ex) {
+            //Under emulationLock so the writer is never opened/closed while the emulation thread is mid-frame
+            //(e.g. during movie/.r08 playback) and about to print that frame's trace to it.
+            synchronized (emulationLock) {
+                tracingEnabled = !tracingEnabled;
+                if (tracingEnabled) {
+                    try {
+                        traceFileWriter = new java.io.PrintWriter(new java.io.BufferedWriter(new java.io.FileWriter("trace_log.txt", false), 1 << 16));
+                    } catch (java.io.IOException ex) {
+                        traceFileWriter = null;
+                    }
+                } else if (traceFileWriter != null) {
+                    traceFileWriter.close();
                     traceFileWriter = null;
                 }
-            } else if (traceFileWriter != null) {
-                traceFileWriter.close();
-                traceFileWriter = null;
             }
+            traceToggleButton.setText(tracingEnabled ? "End Trace" : "Start Trace");
         });
 
         tracePauseButton = new JToggleButton("Pause Emulation");
@@ -2340,7 +3211,7 @@ public class NESEmulator extends JFrame implements Runnable {
         stepButton.addActionListener(e -> stepOneFrame());
 
         logToFileButton = new JToggleButton("Log to File");
-        logToFileButton.addActionListener(e -> {
+        logToFileButton.addActionListener(e -> { synchronized (emulationLock) {
             if (logToFileButton.isSelected()) {
                 String desktopPath = System.getProperty("user.home") + java.io.File.separator + "Desktop"
                         + java.io.File.separator + "trace_log.log";
@@ -2355,7 +3226,7 @@ public class NESEmulator extends JFrame implements Runnable {
                 desktopLogWriter.close();
                 desktopLogWriter = null;
             }
-        });
+        } });
 
         topPanel.add(traceToggleButton);
         topPanel.add(tracePauseButton);
@@ -2385,6 +3256,7 @@ public class NESEmulator extends JFrame implements Runnable {
         JMenuItem openRomItem = new JMenuItem("Open ROM...");
         openRomItem.addActionListener(e -> openRomChooser());
         emulationMenu.add(openRomItem);
+        emulationMenu.add(recentRomsMenu);
 
         emulationMenu.addSeparator();
 
@@ -2400,19 +3272,37 @@ public class NESEmulator extends JFrame implements Runnable {
         resetItem.addActionListener(e -> resetEmulation());
         emulationMenu.add(resetItem);
 
+        JMenu speedMenu = new JMenu("Speed");
+        ButtonGroup speedGroup = new ButtonGroup();
+        String[] speedLabels = {"10%", "25%", "50%", "100% (Normal)", "200%", "400%", "Unclocked"};
+        double[] speedValues = {0.10, 0.25, 0.50, 1.0, 2.0, 4.0, 0};
+        for (int i = 0; i < speedLabels.length; i++) {
+            double speed = speedValues[i];
+            JRadioButtonMenuItem speedItem = new JRadioButtonMenuItem(speedLabels[i], speed == emulationSpeed);
+            speedItem.addActionListener(e -> setEmulationSpeed(speed));
+            speedGroup.add(speedItem);
+            speedMenu.add(speedItem);
+        }
+        emulationMenu.add(speedMenu);
+
         emulationMenu.addSeparator();
 
         JMenuItem playMovieItem = new JMenuItem("Play Movie...");
         playMovieItem.addActionListener(e -> playMovie());
         emulationMenu.add(playMovieItem);
+        emulationMenu.add(recentMoviesMenu);
 
         JMenuItem playR08Item = new JMenuItem("Play .r08 File...");
         playR08Item.addActionListener(e -> openR08Dialog());
         emulationMenu.add(playR08Item);
+        emulationMenu.add(recentR08Menu);
 
         JMenuItem R08toMovie = new JMenuItem("R08 to Movie...");
         R08toMovie.addActionListener(e -> openR08ToMovieDialog());
         emulationMenu.add(R08toMovie);
+
+        dumpVideoItem.addActionListener(e -> toggleVideoDump());
+        emulationMenu.add(dumpVideoItem);
 
         emulationMenu.addSeparator();
 
@@ -2423,7 +3313,11 @@ public class NESEmulator extends JFrame implements Runnable {
         emulationMenu.addSeparator();
 
         JMenuItem exitItem = new JMenuItem("Exit");
-        exitItem.addActionListener(e -> System.exit(0));
+        exitItem.addActionListener(e -> {
+            saveWindowBounds();
+            finishVideoDumpOnExit();
+            System.exit(0);
+        });
         emulationMenu.add(exitItem);
 
 
@@ -2454,7 +3348,10 @@ public class NESEmulator extends JFrame implements Runnable {
 
         JCheckBoxMenuItem oamDecayItem = new JCheckBoxMenuItem("Emulate OAM Decay", PPU.oamDecayEnabled);
         oamDecayItem.setToolTipText("OAM is DRAM: with rendering disabled for more than a few ms its contents decay to $00, as on real hardware.");
-        oamDecayItem.addActionListener(e -> PPU.oamDecayEnabled = oamDecayItem.isSelected());
+        oamDecayItem.addActionListener(e -> {
+            PPU.oamDecayEnabled = oamDecayItem.isSelected();
+            settings.set("oamDecay", PPU.oamDecayEnabled);
+        });
         debugMenu.add(oamDecayItem);
 
         JMenuItem nametableViewer = new JMenuItem("Nametable Viewer");
@@ -2518,8 +3415,117 @@ public class NESEmulator extends JFrame implements Runnable {
         menuBar.add(toolsMenu);
         menuBar.add(debugMenu);
 
+        rebuildRecentMenus();
         return menuBar;
     }
+    //---- .mp4 dump (Emulation > Dump to .mp4) ----
+    //Non-null while dumping. Every frame that finishes emulating is handed to it from afterFrameEmulated(), so
+    //live play, movie/.r08 playback, frame stepping and the TAS Maker are all captured the same way.
+    private volatile VideoDumper videoDumper;
+    //Set around frames that are re-derived off screen (TAS Maker rewind replay) so they stay out of the video.
+    private boolean dumpSkipFrames = false;
+    private final JMenuItem dumpVideoItem = new JMenuItem(DUMP_START_TEXT);
+    private static final String DUMP_START_TEXT = "Dump to .mp4...";
+    private static final String DUMP_STOP_TEXT = "Stop .mp4 Dump";
+
+    private void toggleVideoDump() {
+        if (videoDumper != null) stopVideoDump();
+        else startVideoDump();
+    }
+
+    private void startVideoDump() {
+        String ffmpeg = VideoDumper.findFfmpeg(settings.getString("ffmpegPath", null));
+        if (ffmpeg == null) {
+            JOptionPane.showMessageDialog(this,
+                    "Dumping to .mp4 needs ffmpeg, which was not found on this computer's PATH.\n"
+                            + "Install it (for example: winget install ffmpeg), or pick ffmpeg.exe in the next dialog.",
+                    "ffmpeg not found", JOptionPane.WARNING_MESSAGE);
+            JFileChooser locate = new JFileChooser();
+            locate.setDialogTitle("Locate ffmpeg");
+            if (locate.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
+            ffmpeg = VideoDumper.findFfmpeg(locate.getSelectedFile().getPath());
+            if (ffmpeg == null || !ffmpeg.equals(locate.getSelectedFile().getPath())) {
+                JOptionPane.showMessageDialog(this, "That file could not be run as ffmpeg.", "Error", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+            settings.set("ffmpegPath", ffmpeg);
+        }
+
+        JFileChooser chooser = inLastDir(new JFileChooser(), "video");
+        chooser.setDialogTitle("Dump to .mp4");
+        chooser.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("MP4 video (*.mp4)", "mp4"));
+        String romBase = RomName == null ? "dump" : RomName.replaceFirst("\\.[^.]*$", "");
+        chooser.setSelectedFile(new File(romBase + ".mp4"));
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        File file = chooser.getSelectedFile();
+        if (!file.getName().toLowerCase().endsWith(".mp4")) file = new File(file.getPath() + ".mp4");
+        if (file.exists() && JOptionPane.showConfirmDialog(this, file.getName() + " already exists. Replace it?",
+                "Dump to .mp4", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
+        rememberDir("video", file);
+
+        try {
+            VideoDumper dumper = new VideoDumper(file, ffmpeg);
+            //Under the lock so the dump starts on a frame boundary, with audio and video aligned from frame one.
+            synchronized (emulationLock) {
+                apu.setVideoDumper(dumper);
+                videoDumper = dumper;
+            }
+        } catch (IOException ex) {
+            JOptionPane.showMessageDialog(this, "Could not start the dump: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        dumpVideoItem.setText(DUMP_STOP_TEXT);
+        System.out.println("Dumping video to " + file);
+    }
+
+    //Detaches the dumper from emulation; null if no dump is running.
+    private VideoDumper detachVideoDumper() {
+        synchronized (emulationLock) {
+            VideoDumper dumper = videoDumper;
+            videoDumper = null;
+            apu.setVideoDumper(null);
+            return dumper;
+        }
+    }
+
+    //Finishing the file (audio encode + mux) takes a moment, so it runs off the EDT and emulation carries on.
+    private void stopVideoDump() {
+        VideoDumper dumper = detachVideoDumper();
+        if (dumper == null) return;
+        dumpVideoItem.setText("Finishing .mp4...");
+        dumpVideoItem.setEnabled(false);
+        Thread finisher = new Thread(() -> {
+            String message;
+            int type = JOptionPane.INFORMATION_MESSAGE;
+            try {
+                long frames = dumper.finish();
+                message = String.format("Saved %s%n%d frames (%.1f seconds)", dumper.getOutput().getPath(), frames, frames / 60.0988);
+            } catch (IOException ex) {
+                message = "The dump failed: " + ex.getMessage();
+                type = JOptionPane.ERROR_MESSAGE;
+            }
+            String shown = message;
+            int shownType = type;
+            SwingUtilities.invokeLater(() -> {
+                dumpVideoItem.setText(DUMP_START_TEXT);
+                dumpVideoItem.setEnabled(true);
+                JOptionPane.showMessageDialog(this, shown, "Dump to .mp4", shownType);
+            });
+        }, "NES-VideoDump-Finish");
+        finisher.start(); //non-daemon: a quit right after Stop still lets the file complete
+    }
+
+    //Closing the emulator mid-dump still has to leave a valid .mp4 behind.
+    private void finishVideoDumpOnExit() {
+        VideoDumper dumper = detachVideoDumper();
+        if (dumper == null) return;
+        try {
+            dumper.finish();
+        } catch (IOException ex) {
+            System.err.println("The .mp4 dump failed: " + ex.getMessage());
+        }
+    }
+
     public synchronized void start() {
         if (running) return;
         running = true;
@@ -2545,18 +3551,26 @@ public class NESEmulator extends JFrame implements Runnable {
     public void run() {
         //Real NTSC frame rate, not 60.0: at 60.0 the emulator produces ~0.17% fewer audio
         //samples than the sound card consumes, so the queue slowly drains into dropouts.
-        final double nsPerFrame = 1_000_000_000.0 / 60.0988;
-        //Cap on how many frames to run in one go after a stall (window drag, GC pause).
-        //Bursting through a big backlog floods the audio ring and drops a chunk of sound.
-        final double maxCatchUpFrames = 3;
+        final double baseNsPerFrame = 1_000_000_000.0 / 60.0988;
         long lastTime = System.nanoTime();
+        long lastRender = lastTime;
         double delta = 0;
 
         while (running) {
+            double speed = emulationSpeed;
+            boolean unclocked = speed <= 0;
             long now = System.nanoTime();
-            delta += (now - lastTime) / nsPerFrame;
+            if (unclocked) {
+                //No pacing at all: exactly one frame per pass, back to back.
+                delta = 1;
+            } else {
+                //Cap on how many frames to run in one go after a stall (window drag, GC pause).
+                //Bursting through a big backlog floods the audio ring and drops a chunk of sound.
+                double maxCatchUpFrames = Math.max(3, 3 * speed);
+                delta += (now - lastTime) * speed / baseNsPerFrame;
+                if (delta > maxCatchUpFrames) delta = maxCatchUpFrames;
+            }
             lastTime = now;
-            if (delta > maxCatchUpFrames) delta = maxCatchUpFrames;
 
             while (delta >= 1) {
                 if (!paused && !tasActive && romLoaded()) {
@@ -2565,17 +3579,26 @@ public class NESEmulator extends JFrame implements Runnable {
                         //waiting to acquire it (e.g. openTasMaker() got there first and is mid
                         //hardReset()) - stepping now would race a whole frame into that reset.
                         if (!paused && !tasActive && romLoaded()) {
-                            applyPlaybackInputsForFrame();
-                            updateEmulationFrame();
-                            currentFrame++;
-                            advancePlaybackAfterFrame();
+                            runPlaybackFrame();
                         }
                     }
                 }
                 delta--;
             }
 
-            if (!paused && !tasActive && romLoaded()) {
+            boolean active = !paused && !tasActive && romLoaded();
+            if (unclocked && active) {
+                //Repaint at most ~60 times a second so drawing doesn't eat into emulation time,
+                //and yield rather than sleep so the UI thread still gets a turn at emulationLock.
+                if (now - lastRender >= baseNsPerFrame) {
+                    lastRender = now;
+                    renderFrameWithOverlay();
+                }
+                Thread.yield();
+                continue;
+            }
+
+            if (active) {
                 renderFrameWithOverlay();
             }
 
@@ -2588,6 +3611,21 @@ public class NESEmulator extends JFrame implements Runnable {
         }
     }
 
+    private void setEmulationSpeed(double speed) {
+        emulationSpeed = speed;
+        applyAudioSpeed();
+        settings.set("speed", speed);
+    }
+
+    //Fixed speeds keep sound by resampling (pitch follows the speed); unclocked has no steady rate to
+    //resample to, so it is silent. The TAS Maker paces its own playback at normal speed and owns muting.
+    private void applyAudioSpeed() {
+        double speed = emulationSpeed;
+        boolean unclocked = speed <= 0;
+        apu.setSpeedScale(tasActive || unclocked ? 1.0 : speed);
+        audioPlayer.setSuppressed(unclocked && !tasActive);
+    }
+
     private void stepOneFrame() {
         if (!paused || tasActive) return;
         if (!requireRom()) return;
@@ -2597,12 +3635,20 @@ public class NESEmulator extends JFrame implements Runnable {
 
         //Apply queued taps for this frame, then drop them so they don't bleed into later steps.
         synchronized (emulationLock) {
-            setController1Tracked(controller1Bits | queuedInputBits);
-            queuedInputBits = 0;
+            if (playMovieInputs != null || r08Data != null) {
+                //Movie/.r08 playback owns the controllers: step it exactly like run()'s loop does, so a paused
+                //playback can be traced one frame at a time without desyncing.
+                queuedInputBits = 0;
+                runPlaybackFrame();
+            } else {
+                setController1Tracked(controller1Bits | queuedInputBits);
+                queuedInputBits = 0;
 
-            updateEmulationFrame();
+                updateEmulationFrame();
+                currentFrame++;
 
-            setController1Tracked(controller1Bits);
+                setController1Tracked(controller1Bits);
+            }
         }
         renderFrameWithOverlay();
 
@@ -2611,6 +3657,15 @@ public class NESEmulator extends JFrame implements Runnable {
 
     private void updateEmulationFrame() {
         updateEmulationFrame(null);
+    }
+
+    //One live (non-TAS) frame with movie/.r08 playback applied. Caller holds emulationLock.
+    //Shared by run()'s loop and the Trace Logger's Step button.
+    private void runPlaybackFrame() {
+        applyPlaybackInputsForFrame();
+        updateEmulationFrame();
+        currentFrame++;
+        advancePlaybackAfterFrame();
     }
 
     //rowLabel (TAS Maker's tasAdvanceOneFrame()/seekToFrame() only) stamps the trace with an unambiguous "which row
@@ -2643,8 +3698,20 @@ public class NESEmulator extends JFrame implements Runnable {
     //log file output and debug-window refreshes. Split out so a Precise Trace (which runs
     //the cycles itself, slowly) ends with identical bookkeeping.
     private void afterFrameEmulated(String rowLabel, long startCycle) {
+        VideoDumper dumper = videoDumper;
+        if (dumper != null) {
+            dumper.endFrame(displayPanel.snapshotPixels(), displayPanel.isShowInputOverlay(),
+                    lastControllerOverlayBits, lastController2OverlayBits, !dumpSkipFrames);
+        }
+
         if (rowLabel != null && frameTraceBuffer.length() > 0) {
             frameTraceBuffer.insert(0, "=== " + rowLabel + " | CPU cycles [" + startCycle + ", " + cpu.totalCycles + ") ===\n");
+        } else if (frameTraceBuffer.length() > 0) {
+            //Live (non-TAS) frame, including movie/.r08 playback: each frame's trace is appended to the log file under
+            //its own header. 1-indexed since the last power-on, so during .r08 playback it equals r08FrameCount - the
+            //same numbering the "Transition to ACE-style advancing at frame" field uses. currentFrame is incremented
+            //by the caller only after this returns.
+            frameTraceBuffer.insert(0, "Frame " + (currentFrame + 1) + "\n");
         }
 
         //No explicit render call needed - the PPU already wrote pixels into the display
@@ -2686,24 +3753,35 @@ public class NESEmulator extends JFrame implements Runnable {
 
     private void openRomChooser() {
         if (blockedByPreciseTrace()) return;
-        JFileChooser fileChooser = new JFileChooser();
+        JFileChooser fileChooser = inLastDir(new JFileChooser(), "rom");
         int option = fileChooser.showOpenDialog(this);
         if (option == JFileChooser.APPROVE_OPTION) {
-            File selectedFile = fileChooser.getSelectedFile();
+            rememberDir("rom", fileChooser.getSelectedFile());
+            loadRomFile(fileChooser.getSelectedFile());
+        }
+    }
+
+    //Inserts the ROM and powers on. Shared by Open ROM, Recent ROMs and recent movies that bring their ROM along.
+    private boolean loadRomFile(File selectedFile) {
+        if (blockedByPreciseTrace()) return false;
+        try {
+            Cartridge cart = new Cartridge(selectedFile);
             generateSHA1Hash(selectedFile);
-            try {
-                Cartridge cart = new Cartridge(selectedFile);
-                cart.connectCPU(cpu);
-                synchronized (emulationLock) {
-                    bus.insertCartridge(cart);
-                    bus.hardReset(); //inserting a cartridge is a power-on, not a reset-button press
-                }
-                renderFrameWithOverlay();
-                System.out.println("Successfully loaded ROM: " + selectedFile.getName());
-                RomName = selectedFile.getName();
-            } catch (Exception ex) {
-                JOptionPane.showMessageDialog(this, "Failed to load ROM: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+            cart.connectCPU(cpu);
+            synchronized (emulationLock) {
+                bus.insertCartridge(cart);
+                bus.hardReset(); //inserting a cartridge is a power-on, not a reset-button press
             }
+            renderFrameWithOverlay();
+            System.out.println("Successfully loaded ROM: " + selectedFile.getName());
+            RomName = selectedFile.getName();
+            currentRomFile = selectedFile.getAbsoluteFile();
+            settings.addRecent(RECENT_ROMS, new EmulatorSettings.Recent(currentRomFile.getPath()));
+            rebuildRecentMenus();
+            return true;
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Failed to load ROM: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+            return false;
         }
     }
 
@@ -2714,6 +3792,12 @@ public class NESEmulator extends JFrame implements Runnable {
             byte[] fileBytes = fis.readAllBytes();
             byte[] hashBytes = digest.digest(fileBytes);
             RomMd5Base64 = fceuxRomMd5(fileBytes);
+            int romStart = Math.min(fileBytes.length, 16 + ((fileBytes.length >= 16 && (fileBytes[6] & 0x04) != 0) ? 512 : 0));
+            StringBuilder noHeaderHex = new StringBuilder();
+            for (byte b : MessageDigest.getInstance("SHA-1").digest(Arrays.copyOfRange(fileBytes, romStart, fileBytes.length))) {
+                noHeaderHex.append(String.format("%02X", b));
+            }
+            RomSha1NoHeader = noHeaderHex.toString();
 
             StringBuilder hexString = new StringBuilder();
             for (byte b : hashBytes) {

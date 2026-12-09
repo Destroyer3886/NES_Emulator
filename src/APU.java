@@ -12,6 +12,19 @@ public class APU {
     private AudioPlayer audioPlayer;
     public void connectAudioPlayer(AudioPlayer audioPlayer) { this.audioPlayer = audioPlayer; }
 
+    //Non-null while an .mp4 dump is running (see clock()). Deliberately not part of State: a savestate load
+    //must not disturb the recording.
+    private volatile VideoDumper videoDumper;
+    private double dumpAccum = 0;
+    private int dumpCount = 0;
+    private double dumpCycleAccumulator = 0;
+    public void setVideoDumper(VideoDumper dumper) {
+        dumpAccum = 0;
+        dumpCount = 0;
+        dumpCycleAccumulator = 0;
+        videoDumper = dumper;
+    }
+
     //Downsamples ~1.789773MHz CPU clock to 44100Hz via box-filter averaging;
     //remainder tracked so the 40.6:1 ratio doesn't drift.
     private static final double CPU_HZ = 1789773.0;
@@ -21,6 +34,9 @@ public class APU {
     //so without this the queue starves (dropouts) or overflows (dropped audio).
     private double outputSampleHz = SAMPLE_HZ;
     private static final double MAX_RATE_ADJUST = 0.01;
+    //Emulation speed relative to real time (Emulation > Speed); picked up at the next rate check.
+    private volatile double speedScale = 1.0;
+    public void setSpeedScale(double scale) { speedScale = scale > 0 ? scale : 1.0; }
     private static final int RATE_CHECK_INTERVAL = 128; //output samples between checks
     private int samplesSinceRateCheck = 0;
     private double queuedAverage = -1;
@@ -736,8 +752,25 @@ public class APU {
             noise.clockTimer();
         }
 
-        outputAccum += getOutputSample();
+        double mixed = getOutputSample();
+        outputAccum += mixed;
         outputCount++;
+
+        //.mp4 dump feed: its own box filter at a fixed 44100Hz of emulated time, untouched by the speaker-side
+        //rate nudging / speed scaling above, so the recording stays locked to the frames it accompanies.
+        VideoDumper dumper = videoDumper;
+        if (dumper != null) {
+            dumpAccum += mixed;
+            dumpCount++;
+            dumpCycleAccumulator += VideoDumper.AUDIO_HZ;
+            if (dumpCycleAccumulator >= CPU_HZ) {
+                dumpCycleAccumulator -= CPU_HZ;
+                dumper.audioSample(dumpAccum / dumpCount);
+                dumpAccum = 0;
+                dumpCount = 0;
+            }
+        }
+
         sampleCycleAccumulator += outputSampleHz;
         if (sampleCycleAccumulator >= CPU_HZ) {
             sampleCycleAccumulator -= CPU_HZ;
@@ -758,14 +791,17 @@ public class APU {
     //from wobbling with it (a 1% pitch shift is inaudible, a fast-moving one isn't).
     private void adjustOutputRate() {
         int queued = audioPlayer.getQueuedSamples();
-        if (queued < 0) { outputSampleHz = SAMPLE_HZ; queuedAverage = -1; return; }
+        //Fewer samples per emulated second when running fast (more when slow), so the sound card
+        //still gets ~44100 per real second; the audio pitch-shifts with the speed instead of breaking up.
+        double baseHz = SAMPLE_HZ / speedScale;
+        if (queued < 0) { outputSampleHz = baseHz; queuedAverage = -1; return; }
         if (queuedAverage < 0) queuedAverage = queued;
         else queuedAverage += (queued - queuedAverage) * 0.05;
         double target = AudioPlayer.TARGET_QUEUE_SAMPLES;
         double error = (target - queuedAverage) / target;
         if (error > 1) error = 1;
         if (error < -1) error = -1;
-        outputSampleHz = SAMPLE_HZ * (1.0 + MAX_RATE_ADJUST * error);
+        outputSampleHz = baseHz * (1.0 + MAX_RATE_ADJUST * error);
     }
 
     private void stepFrameSequencer() {

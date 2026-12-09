@@ -104,21 +104,35 @@ public class PPU {
     private int v = 0x0000;
     private int t = 0x0000;
 
-    //A12 state for CPU-side $2006/$2007 accesses: blargg's mmc3_irq_tests toggle $2006
-    //with rendering off, which the renderer's per-scanline approximation can't see.
+    //Level of address line A12 on the PPU bus, which the cartridge watches (MMC3's scanline counter).
+    //While rendering the bus carries each fetch's address (see aleDot/readDot and the sprite twins);
+    //otherwise it carries v, so $2006/$2007 accesses move it too (blargg's mmc3_test toggles it that way).
     private boolean a12 = false;
+    //The cartridge sees each level change A12_CART_DELAY_DOTS later than the dot this emulator puts the
+    //address on the bus (a12History holds the last dots' levels, a12AtCart what was last reported). The lag
+    //is calibrated against blargg's mmc3_test "4-scanline_timing", which brackets the IRQ to a single CPU
+    //cycle on scanlines 0, 1 and 239 for both pattern-table layouts; only this value passes all of them.
+    private static final int A12_CART_DELAY_DOTS = 2;
+    private int a12History = 0;
+    private boolean a12AtCart = false;
 
-    //Separate A12 state for the render-fetch approximation; sharing one level with the
-    //bus tracker produced spurious MMC3 clocks (mmc3_irq_tests).
-    private boolean renderA12 = false;
+    private void setBusA12(int address) {
+        a12 = (address & 0x1000) != 0;
+    }
 
-    //Clocks the mapper IRQ counter on an A12 0->1 edge.
-    private void clockA12(int address) {
-        boolean newA12 = (address & 0x1000) != 0;
-        if (newA12 && !a12 && bus != null) {
-            bus.clockMapperIRQ();
+    //Once per dot, before the dot's own work.
+    private void reportA12ToCartridge() {
+        a12History = ((a12History << 1) | (a12 ? 1 : 0)) & ((1 << A12_CART_DELAY_DOTS) - 1);
+        boolean level = (a12History & (1 << (A12_CART_DELAY_DOTS - 1))) != 0;
+        if (level != a12AtCart) {
+            a12AtCart = level;
+            if (bus != null) bus.ppuA12(level);
         }
-        a12 = newA12;
+    }
+
+    //True while the fetch logic, not v, is driving the address bus.
+    private boolean fetchesOwnBus() {
+        return (ppumask & 0x18) != 0 && (scanline <= 239 || scanline == 261);
     }
     private int fineX = 0;
     private byte readBuffer = 0x00;
@@ -214,6 +228,7 @@ public class PPU {
         reset();
         ppustatus = 0xA0;
         oamaddr = 0; ppuaddr = 0; v = 0;
+        a12 = false; a12History = 0; a12AtCart = false;
         java.util.Arrays.fill(nametables, (byte) 0xFF);
         for (int i = 0; i < 32; i++) paletteRam[i] = (byte) PALETTE_POWER_ON[i];
         java.util.Arrays.fill(oam, (byte) 0);
@@ -225,6 +240,38 @@ public class PPU {
         vblankStarted = false;
         lastFrameHadHit = false;
         hitOccurredThisFrame = false;
+
+        //Everything else back to its constructor value too. A power cycle that left any of this behind made
+        //"replay from power-on" depend on what the machine was doing beforehand (a stale VBlank level could
+        //fire an NMI, a stale evaluation marker could skip a scanline's sprite evaluation), so the same movie
+        //could play back differently after a seek.
+        nmiVblLevel = false; pendingVblNmiEdge = false; suppressVblSet = false;
+        nmiLine = false;
+        octalLatch = 0;
+        ppuDataReadThisDot = false; ppuDataReadServiced = false;
+        ppuDataReadDelay = 0; ppuDataReadAddr = 0; ppuDataIncPending = false;
+        pendingVValue = 0; pendingVDelay = 0;
+        java.util.Arrays.fill(sprShiftLo, 0); java.util.Arrays.fill(sprShiftHi, 0);
+        java.util.Arrays.fill(sprAttrLatch, 0); java.util.Arrays.fill(sprCounter, 0);
+        java.util.Arrays.fill(sprPixelOut, 0);
+        java.util.Arrays.fill(sprHalted, false); java.util.Arrays.fill(sprIsZero, false);
+        sprFetchLo = 0; sprFetchHi = 0;
+        java.util.Arrays.fill(secondaryOam, (byte) 0);
+        evalAddr = 0; evalCopyRemaining = 0; evalSecCount = 0; evalSpritesScanned = 0;
+        evalLastReadValue = 0; evalTargetScanline = 0; evalActive = false;
+        evalFirstStep = false; evalSpriteZeroInRange = false;
+        evalStepsExecuted = 0; evalStartedForScanline = -1;
+        evalAddrTotalAdvance = 0; evalSecWriteFrozen = false;
+        evalLastStepWasMidCopy = false; evalWasOverflowScanRead = false;
+        evalOverflowInitialized = false;
+        evalOverflowN = 0; evalOverflowM = 0; evalOverflowState = 0; evalOverflowFreezeStep = 0;
+        evalOverflowNWrapped = false;
+        oamCorruptionPending = false; oamCorruptionSeed = 0;
+        rowShowBackground = false; rowShowSprites = false;
+        rowShowLeftBackground = false; rowShowLeftSprites = false;
+        rowBackdropPaletteIdx = 0;
+        bgNextTileId = 0; bgNextAttr = 0; bgNextLsb = 0; bgNextMsb = 0;
+        bgShiftPatternLo = 0; bgShiftPatternHi = 0; bgShiftAttrLo = 0; bgShiftAttrHi = 0;
     }
 
     //TAS Maker greenzone checkpoint; see CPU.State for why it's only taken at instruction boundaries.
@@ -240,6 +287,8 @@ public class PPU {
         int cycle, scanline;
         boolean lastFrameHadHit, hitOccurredThisFrame;
         boolean nmiLine, nmiVblLevel, suppressVblSet, vblankStarted, pendingVblNmiEdge, oddFrame;
+        boolean a12, a12AtCart;
+        int a12History;
         int[] sprShiftLo, sprShiftHi, sprAttrLatch, sprCounter, sprPixelOut;
         boolean[] sprHalted, sprIsZero;
         boolean rowShowBackground, rowShowSprites, rowShowLeftBackground, rowShowLeftSprites;
@@ -251,6 +300,12 @@ public class PPU {
         boolean evalActive;
         int octalLatch, ppuDataReadDelay, ppuDataReadAddr, pendingMaskValue, pendingMaskDelay, pendingVValue, pendingVDelay;
         int warmupDotsRemaining;
+        //Carried between scanlines / across VBlank, so a checkpoint has to hold them as well.
+        boolean ppuDataIncPending, oamCorruptionPending;
+        int oamCorruptionSeed, evalStartedForScanline, sprFetchLo, sprFetchHi;
+        boolean evalFirstStep, evalSpriteZeroInRange, evalSecWriteFrozen, evalLastStepWasMidCopy, evalWasOverflowScanRead;
+        boolean evalOverflowInitialized, evalOverflowNWrapped;
+        int evalAddrTotalAdvance, evalOverflowN, evalOverflowM, evalOverflowState, evalOverflowFreezeStep;
         long dotClock;
         long[] oamRefreshDot;
     }
@@ -267,6 +322,7 @@ public class PPU {
         s.ppuaddr = ppuaddr; s.ppudata = ppudata;
         s.addressLatch = addressLatch;
         s.v = v; s.t = t; s.fineX = fineX;
+        s.a12 = a12; s.a12AtCart = a12AtCart; s.a12History = a12History;
         s.readBuffer = readBuffer;
         s.ppuDataBus = ppuDataBus;
         s.ppuDataBusDecay = ppuDataBusDecay;
@@ -298,6 +354,16 @@ public class PPU {
         s.pendingMaskValue = pendingMaskValue; s.pendingMaskDelay = pendingMaskDelay;
         s.pendingVValue = pendingVValue; s.pendingVDelay = pendingVDelay;
         s.warmupDotsRemaining = warmupDotsRemaining;
+        s.ppuDataIncPending = ppuDataIncPending; s.oamCorruptionPending = oamCorruptionPending;
+        s.oamCorruptionSeed = oamCorruptionSeed; s.evalStartedForScanline = evalStartedForScanline;
+        s.sprFetchLo = sprFetchLo; s.sprFetchHi = sprFetchHi;
+        s.evalFirstStep = evalFirstStep; s.evalSpriteZeroInRange = evalSpriteZeroInRange;
+        s.evalSecWriteFrozen = evalSecWriteFrozen; s.evalLastStepWasMidCopy = evalLastStepWasMidCopy;
+        s.evalWasOverflowScanRead = evalWasOverflowScanRead;
+        s.evalOverflowInitialized = evalOverflowInitialized; s.evalOverflowNWrapped = evalOverflowNWrapped;
+        s.evalAddrTotalAdvance = evalAddrTotalAdvance;
+        s.evalOverflowN = evalOverflowN; s.evalOverflowM = evalOverflowM;
+        s.evalOverflowState = evalOverflowState; s.evalOverflowFreezeStep = evalOverflowFreezeStep;
         return s;
     }
 
@@ -312,6 +378,7 @@ public class PPU {
         ppuaddr = s.ppuaddr; ppudata = s.ppudata;
         addressLatch = s.addressLatch;
         v = s.v; t = s.t; fineX = s.fineX;
+        a12 = s.a12; a12AtCart = s.a12AtCart; a12History = s.a12History;
         readBuffer = s.readBuffer;
         ppuDataBus = s.ppuDataBus;
         ppuDataBusDecay = s.ppuDataBusDecay;
@@ -343,6 +410,18 @@ public class PPU {
         pendingMaskValue = s.pendingMaskValue; pendingMaskDelay = s.pendingMaskDelay;
         pendingVValue = s.pendingVValue; pendingVDelay = s.pendingVDelay;
         warmupDotsRemaining = s.warmupDotsRemaining;
+        ppuDataIncPending = s.ppuDataIncPending; oamCorruptionPending = s.oamCorruptionPending;
+        oamCorruptionSeed = s.oamCorruptionSeed; evalStartedForScanline = s.evalStartedForScanline;
+        sprFetchLo = s.sprFetchLo; sprFetchHi = s.sprFetchHi;
+        evalFirstStep = s.evalFirstStep; evalSpriteZeroInRange = s.evalSpriteZeroInRange;
+        evalSecWriteFrozen = s.evalSecWriteFrozen; evalLastStepWasMidCopy = s.evalLastStepWasMidCopy;
+        evalWasOverflowScanRead = s.evalWasOverflowScanRead;
+        evalOverflowInitialized = s.evalOverflowInitialized; evalOverflowNWrapped = s.evalOverflowNWrapped;
+        evalAddrTotalAdvance = s.evalAddrTotalAdvance;
+        evalOverflowN = s.evalOverflowN; evalOverflowM = s.evalOverflowM;
+        evalOverflowState = s.evalOverflowState; evalOverflowFreezeStep = s.evalOverflowFreezeStep;
+        //Only meaningful within one dot; a checkpoint is never taken mid-dot.
+        ppuDataReadThisDot = false; ppuDataReadServiced = false;
     }
 
     //Loopy Y increment at dot 256: coarse Y past 29 flips the vertical nametable (bit 11);
@@ -408,6 +487,7 @@ public class PPU {
     //ALE dot: if a $2007 Read lands on the same dot, the latch keeps its stale low byte and
     //both that read and the next read dot go through it ("ALE + Read").
     private void aleDot(int phase) {
+        setBusA12(fetchAleAddr(phase));
         if (ppuDataReadThisDot) {
             readBuffer = ppuRead((fetchAleAddr(phase) & 0x3F00) | octalLatch);
             ppuDataReadServiced = true;
@@ -418,6 +498,7 @@ public class PPU {
 
     private int readDot(int phase) {
         int addr = (fetchAleAddr(phase) & 0x3F00) | octalLatch;
+        setBusA12(addr);
         int data = ppuRead(addr) & 0xFF;
         //Address/data share pins, so the latch tracks the data byte until the next ALE.
         octalLatch = data;
@@ -432,6 +513,7 @@ public class PPU {
     //Sprite-fetch counterpart to aleDot/readDot (dots 257-320): each slot's first two fetches are
     //garbage nametable reads through v, still visible to $2007 (AccuracyCoin "AT* reads are NT reads").
     private void spriteAleDot(int addr) {
+        setBusA12(addr);
         if (ppuDataReadThisDot) {
             readBuffer = ppuRead((addr & 0x3F00) | octalLatch);
             ppuDataReadServiced = true;
@@ -442,6 +524,7 @@ public class PPU {
 
     private int spriteReadDot(int addr) {
         int a = (addr & 0x3F00) | octalLatch;
+        setBusA12(a);
         int data = ppuRead(a) & 0xFF;
         octalLatch = data;
         //Same as readDot: a $2007 read here rides along on the fetch.
@@ -602,7 +685,7 @@ public class PPU {
 
             case 0x2007: { //PPUDATA
                 flushPendingV();
-                clockA12(v);
+                if (!fetchesOwnBus()) setBusA12(v);
                 byte data = readBuffer;
                 //For palette addresses the buffer still loads the underlying nametable byte ($1000 lower).
                 boolean delayedBuffer = (ppumask & 0x18) != 0 && (scanline <= 239 || scanline == 261);
@@ -627,7 +710,7 @@ public class PPU {
                 } else {
                     incrementVramAddressAfterCpuAccess();
                 }
-                clockA12(v); //the increment itself can pulse A12
+                if (!fetchesOwnBus()) setBusA12(v); //the increment itself can pulse A12
                 ppuDataBus = data & 0xFF;
                 ppuDataBusDecay = PPU_BUS_DECAY_TICKS;
                 return data;
@@ -701,17 +784,17 @@ public class PPU {
                         pendingVDelay = PPUADDR_WRITE_DELAY_DOTS;
                     } else {
                         v = t;
-                        clockA12(v);
+                        setBusA12(v);
                     }
                     addressLatch = false;
                 }
                 break;
             case 0x2007: //PPUDATA
                 flushPendingV();
-                clockA12(v);
+                if (!fetchesOwnBus()) setBusA12(v);
                 ppuWrite(v, data);
                 incrementVramAddressAfterCpuAccess();
-                clockA12(v); //the increment itself can pulse A12
+                if (!fetchesOwnBus()) setBusA12(v); //the increment itself can pulse A12
                 break;
         }
     }
@@ -824,7 +907,7 @@ public class PPU {
         if (pendingVDelay > 0) {
             pendingVDelay = 0;
             v = pendingVValue;
-            clockA12(v);
+            if (!fetchesOwnBus()) setBusA12(v);
         }
     }
 
@@ -838,6 +921,8 @@ public class PPU {
             oamCorruptionSeed = currentSecondaryOamAddr();
             oamCorruptionPending = true;
         }
+        //With the fetches stopped the address bus falls back to v, whose bit 12 is fine Y bit 0.
+        if (wasRendering && !nowRendering) setBusA12(v);
     }
 
     public void step() {
@@ -846,8 +931,10 @@ public class PPU {
 
         if (warmupDotsRemaining > 0) warmupDotsRemaining--;
 
+        reportA12ToCartridge();
+
         if (pendingMaskDelay > 0 && --pendingMaskDelay == 0) applyPpuMask(pendingMaskValue);
-        if (pendingVDelay > 0 && --pendingVDelay == 0) { v = pendingVValue; clockA12(v); }
+        if (pendingVDelay > 0 && --pendingVDelay == 0) { v = pendingVValue; if (!fetchesOwnBus()) setBusA12(v); }
 
         ppuDataReadThisDot = ppuDataReadDelay > 0 && --ppuDataReadDelay == 0;
         ppuDataReadServiced = false;
@@ -891,6 +978,9 @@ public class PPU {
             java.util.Arrays.fill(sprPixelOut, 0);
         }
 
+        //The post-render line fetches nothing, so the address bus goes back to carrying v.
+        if (scanline == 240 && cycle == 1 && renderingEnabled) setBusA12(v);
+
         if (scanline <= 239) {
             if (cycle == 1) {
                 prepareScanline(scanline);
@@ -919,19 +1009,6 @@ public class PPU {
                     debugLineRendered[next] = true;
                 }
             }
-            //MMC3 A12 approximation: the pattern-table half changes at the sprite fetches (dot 257,
-            //PPUCTRL bit 3) and the BG prefetch (dot 321, bit 4); only a rising edge clocks.
-            if (cycle == 257) {
-                boolean newRenderA12 = ((ppuctrl & 0x08) != 0);
-                if (newRenderA12 && !renderA12 && bus != null) bus.clockMapperIRQ();
-                renderA12 = newRenderA12;
-            }
-            if (cycle == 321) {
-                boolean newRenderA12 = ((ppuctrl & 0x10) != 0);
-                if (newRenderA12 && !renderA12 && bus != null) bus.clockMapperIRQ();
-                renderA12 = newRenderA12;
-            }
-
             //Sprite evaluation (65-256) and fetch (257-320) run with bg OR sprites enabled
             //("Rendering Flag Behavior" test 3, "Sprite Overflow Behavior" test 4). A $2004 lookahead may have started it a dot early.
             if (cycle == 65 && evalStartedForScanline != scanline) {
@@ -967,6 +1044,12 @@ public class PPU {
                 scanline = 0;
                 oddFrame = !oddFrame;
             }
+            //Idle dot 0 after a rendered line: the address bus already shows the pattern address of the line's
+            //first background fetch (worked out during the previous line's two dummy nametable fetches, so not
+            //on the pre-render line, which follows VBlank). With the background at $1000 this one-dot A12 pulse
+            //splits the low stretch between those dummy fetches (337-340) and dots 1-4, keeping it too short for
+            //the MMC3's filter - which is why that layout still clocks only once a scanline (at dot 324).
+            if (renderingEnabled && scanline <= 239) setBusA12(fetchAleAddr(2));
             //nmiVblLevel drops at 261/0, one dot before the $2002 bits clear at dot 1.
             if (scanline == 261) {
                 nmiVblLevel = false;
