@@ -22,12 +22,15 @@ public class Cartridge {
     final int submapper;
     final boolean nes20;
     final boolean fourScreen;
+    final File romFile;         //the .nes file this came from (null for the blank stand-in)
+    final int headerChrRamSize; //CHR RAM the NES 2.0 header declares (possibly next to CHR ROM); -1 when it can't say
     private final boolean headerMirrorHorizontal;
 
     private final Mapper mapper;
     private CPU cpu;
 
     public Cartridge(File file) throws IOException {
+        romFile = file;
         byte[] header = new byte[16];
         try (FileInputStream fis = new FileInputStream(file)) {
             if (fis.read(header) != 16) throw new IOException("Invalid iNES ROM file (header too short)");
@@ -68,11 +71,22 @@ public class Cartridge {
             fourScreen = (flags6 & 0x08) != 0;
             headerMirrorHorizontal = (flags6 & 0x01) == 0;
 
-            if (!isSupported(mapperID)) {
-                throw new IOException("Unsupported mapper " + mapperID + " - supported boards: "
+            //Boards outside the built-in set come from the description files in res/Mappers
+            //(-Dnes.mappers.preferFiles=true lets a file stand in for a built-in board: a way to check the script
+            //engine against the Java implementation of the same board, never the normal behavior.)
+            boolean builtIn = isBuiltIn(mapperID)
+                    && !(Boolean.getBoolean("nes.mappers.preferFiles") && MapperLibrary.find(mapperID) != null);
+            MapperLibrary.Def scripted = builtIn ? null : MapperLibrary.find(mapperID);
+            if (!builtIn && scripted == null) {
+                String broken = MapperLibrary.errorFor(mapperID);
+                if (broken != null) throw new IOException("The mapper file for mapper " + mapperID + " has an error:\n" + broken);
+                throw new IOException("Unsupported mapper " + mapperID + " - built-in boards: "
                         + "NROM, SxROM/MMC1, UxROM, UN1ROM, CNROM, TxROM/MMC3, HKROM/MMC6, TxSROM, TQROM, DxROM, "
-                        + "ExROM/MMC5, AxROM, PxROM/MMC2, FxROM/MMC4, CPROM, BNROM/NINA-001, GxROM, NES-EVENT");
+                        + "ExROM/MMC5, AxROM, PxROM/MMC2, FxROM/MMC4, CPROM, BNROM/NINA-001, GxROM, NES-EVENT, "
+                        + "Color Dreams, VRC2a, Action 53.\nOther boards can be added as a .mapper file in "
+                        + MapperLibrary.folder().getPath() + " (see the README there).");
             }
+            headerChrRamSize = nes20 ? chrRamSize : -1;
 
             if ((flags6 & 0x04) != 0) fis.skip(512); //trainer
 
@@ -81,7 +95,7 @@ public class Cartridge {
 
             if (chrSize == 0) {
                 chrIsRam = true;
-                if (chrRamSize <= 0) chrRamSize = defaultChrRamSize(mapperID);
+                if (chrRamSize <= 0) chrRamSize = scripted != null ? scripted.chrRamDefault : defaultChrRamSize(mapperID);
                 chrMem = new byte[chrRamSize];
             } else {
                 chrIsRam = false;
@@ -93,15 +107,38 @@ public class Cartridge {
                 //iNES 1.0: byte 8 is the PRG RAM size in 8KB units, but 0 historically
                 //meant "8KB if the board has any", so fall back to what the board carries.
                 int b8 = archaic ? 0 : (header[8] & 0xFF);
-                prgRamSize = b8 != 0 ? b8 * 8192 : defaultPrgRamSize(mapperID, battery, chrIsRam);
+                prgRamSize = b8 != 0 ? b8 * 8192 : scripted != null ? scripted.prgRamDefault : defaultPrgRamSize(mapperID, battery, chrIsRam);
             }
             prgRam = new byte[prgRamSize];
+
+            this.mapper = scripted != null ? scripted.instantiate() : createMapper(mapperID, submapper);
         }
 
-        mapper = createMapper(mapperID, submapper);
-        mapper.init(this);
+        try {
+            mapper.init(this);
+        } catch (MapperScript.ScriptError e) {
+            throw new IOException("The mapper file for mapper " + mapperID + " has an error:\n" + e.getMessage());
+        }
         mapper.reset();
     }
+
+    //An empty stand-in cartridge that mapper files are test-compiled against when res/Mappers is scanned
+    private Cartridge() {
+        prgRom = new byte[32768];
+        chrMem = new byte[8192];
+        chrIsRam = true;
+        prgRam = new byte[8192];
+        battery = false;
+        mapperID = -1;
+        submapper = 0;
+        nes20 = true;
+        fourScreen = false;
+        headerChrRamSize = 8192;
+        headerMirrorHorizontal = true;
+        romFile = null;
+        mapper = null;
+    }
+    static Cartridge blank() { return new Cartridge(); }
 
     private static void readFully(FileInputStream fis, byte[] dst, int len) throws IOException {
         int off = 0;
@@ -122,16 +159,18 @@ public class Cartridge {
         return (long) ((msb << 8) | lsb) * unit;
     }
 
-    private static boolean isSupported(int id) {
+    //The boards implemented in Java; these never come from res/Mappers
+    static boolean isBuiltIn(int id) {
         switch (id) {
-            case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 9: case 10: case 13:
-            case 34: case 66: case 94: case 105: case 118: case 119: case 155: case 180: case 185: case 206:
+            case 0: case 1: case 2: case 3: case 4: case 5: case 7: case 9: case 10: case 11: case 13:
+            case 22: case 28: case 34: case 66: case 94: case 105: case 118: case 119: case 155: case 180: case 185: case 206:
                 return true;
             default: return false;
         }
     }
 
     private static int defaultChrRamSize(int mapperID) {
+        if (mapperID == 28) return 32768;        //Action 53
         return mapperID == 13 ? 16384 : 8192; //CPROM carries 16KB; every other RAM board 8KB
     }
 
@@ -158,7 +197,10 @@ public class Cartridge {
             case 5: return new MapperMMC5();
             case 7: return new MapperAxROM();
             case 9: case 10: return new MapperMMC2(id == 10);
+            case 11: return new MapperColorDreams();
             case 13: return new MapperCPROM();
+            case 22: return new MapperVRC2a();
+            case 28: return new MapperAction53();
             case 34: return new MapperBNROM();
             case 66: return new MapperGxROM();
             case 105: return new MapperEvent();
@@ -181,6 +223,10 @@ public class Cartridge {
     public void cpuWrite(int address, int data) { mapper.cpuWrite(address & 0xFFFF, data & 0xFF); }
     public void cpuBusSnoop(int address, int data) { mapper.cpuBusSnoop(address & 0xFFFF, data & 0xFF); }
     public void cpuClock() { mapper.cpuClock(); }
+    public boolean watchesIoArea() { return mapper.watchesIoArea(); }
+    public void softReset() { mapper.softReset(); }
+    //Taken out of the console for good
+    public void eject() { if (mapper != null) mapper.powerOff(); }
 
     //---- PPU bus -------------------------------------------------------------------
     public byte ppuRead(int address) { return (byte) mapper.chrRead(address & 0x1FFF); }
@@ -229,9 +275,15 @@ public class Cartridge {
 
     //Back to power-on (CHR RAM, PRG RAM, mapper registers); used by TAS Maker
     //replay-from-power-on so repeated replays of one input log are deterministic.
-    public void hardReset() {
+    //PRG RAM comes up all $00, as it does in other emulators (BizHawk, Mesen, FCEUX), so their movies sync.
+    public void hardReset() { hardReset(false); }
+
+    //consoleRamPattern: PRG RAM gets the same boot pattern as the console's work RAM instead, which is
+    //closer to what a real SRAM chip does (free play only).
+    public void hardReset(boolean consoleRamPattern) {
         if (chrIsRam) java.util.Arrays.fill(chrMem, (byte) 0);
-        Bus.fillPowerOnPattern(prgRam); //same SRAM boot pattern as the console's work RAM
+        if (consoleRamPattern) Bus.fillPowerOnPattern(prgRam);
+        else java.util.Arrays.fill(prgRam, (byte) 0);
         mapper.reset();
     }
 

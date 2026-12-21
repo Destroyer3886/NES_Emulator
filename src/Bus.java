@@ -3,7 +3,7 @@ public class Bus {
     private final byte[] ram = new byte[2048];
 
     //Power-on RAM pattern "$00 $00 $00 $00 $FF $FF $FF $FF" repeating: the dominant pattern on
-    //real consoles and the one FCEUX uses, so .fm2 movies made there sync here.
+    //real consoles and the one FCEUX and BizHawk use, so movies made there sync here.
     public static void fillPowerOnPattern(byte[] mem) {
         for (int i = 0; i < mem.length; i++) mem[i] = (i & 4) != 0 ? (byte) 0xFF : (byte) 0x00;
     }
@@ -69,6 +69,17 @@ public class Bus {
         if (controllerStrobe) controller2Shift = controller2;
     }
 
+    //NES-001 controller ports clock on the falling edge of their /OE, which stays low across back-to-back
+    //reads of the same port (the address bus doesn't move), so a DMC DMA halt's repeated dummy reads of
+    //$4016 shift the controller only once (blargg dmc_dma_during_read4 "dma_4016_read": one extra read).
+    private final long[] lastJoyReadCycle = {-2, -2};
+    private boolean joyReadContinues(int port) {
+        long now = cpu != null ? cpu.totalCycles : 0;
+        boolean cont = now == lastJoyReadCycle[port] + 1;
+        lastJoyReadCycle[port] = now;
+        return cont;
+    }
+
     public Bus(PPU ppu, APU apu) {
         fillPowerOnPattern(ram);
         this.ppu = ppu;
@@ -82,26 +93,72 @@ public class Bus {
     }
 
     public void insertCartridge(Cartridge cart) {
+        if (cartridge != null && cartridge != cart) cartridge.eject();
         this.cartridge = cart;
     }
 
     //Reset button: RAM, A/X/Y, PPU VRAM/OAM/palette and mapper state are left alone;
     //the CPU re-runs its reset sequence, the PPU is held in reset and the APU is silenced.
     public void reset() {
+        if (cartridge != null) cartridge.softReset(); //first: the CPU's reset reads the vector through the board
         if (cpu != null) cpu.reset();
         if (ppu != null) ppu.reset();
         if (apu != null) apu.softReset();
+        runCpuResetSequence();
         NESEmulator.currentFrame = 0;
+    }
+
+    //The 6502 spends 7 cycles in its reset sequence before the first instruction is fetched, and the PPU is
+    //already counting dots through them. The CPU core jumps straight to the reset vector, so the PPU gets those
+    //cycles here; without them every boot-time wait-for-VBlank loop lands 21 dots off from hardware (visible
+    //in blargg sprite_overflow_tests "5.Emulator", which disables rendering at a dot fixed by power-on timing).
+    private static final int CPU_RESET_CYCLES = 7;
+    private void runCpuResetSequence() { runCpuResetSequence(0); }
+
+    //extraDots (0-2) shifts which PPU dot each CPU cycle lines up with: the CPU/PPU clock alignment, which on a
+    //real console is settled by chance at power-on. 0 is the alignment every deterministic boot uses.
+    private void runCpuResetSequence(int extraDots) {
+        if (ppu == null) return;
+        for (int i = 0; i < CPU_RESET_CYCLES * 3 + extraDots; i++) ppu.step();
     }
 
     //Full power-on reset (vs. soft reset() above); used by TAS Maker replay-from-power-on
     //so replays of the same input log land on identical state
-    public void hardReset() {
+    //Deterministic power-on: every boot is identical, which movies, the TAS Maker, brute force and the test
+    //runners all rely on. It is the power-on state other emulators settle on, checked against the frame-0
+    //savestate of BizHawk's NesHawk: work RAM in the 00/FF pattern, PPUSTATUS $00 (VBlank flag clear),
+    //nametable RAM, OAM, PRG RAM and CHR RAM all $00, and blargg's measured palette. Movies recorded in those
+    //emulators therefore line up with this one frame for frame (see MovieImporter's frame offsets).
+    public void hardReset() { hardReset(PPU.POWER_ON_STATUS, 0, false); }
+
+    //Power-on the way a real console does it, with what hardware leaves to chance picked at random: the PPU's
+    //VBlank / sprite overflow flags, the CPU/PPU clock alignment, and a little noise in work RAM; nametable
+    //RAM comes up $FF and PRG RAM in the work RAM pattern.
+    //Only for free play: anything that replays recorded input must use hardReset() or it can desync.
+    public void hardResetRandomized() {
+        java.util.concurrent.ThreadLocalRandom rng = java.util.concurrent.ThreadLocalRandom.current();
+        hardReset((rng.nextBoolean() ? 0x80 : 0) | (rng.nextBoolean() ? 0x20 : 0), rng.nextInt(3), true);
+    }
+
+    //Work RAM settles to its resting pattern at power-on; only the odd cell comes up the other way.
+    //Roughly 1 byte in 50 gets a single flipped bit.
+    private static void addPowerOnNoise(byte[] mem) {
+        java.util.concurrent.ThreadLocalRandom rng = java.util.concurrent.ThreadLocalRandom.current();
+        for (int i = 0; i < mem.length; i++) {
+            if (rng.nextInt(50) == 0) mem[i] ^= (byte) (1 << rng.nextInt(8));
+        }
+    }
+
+    //realConsole: the free-play boot (hardResetRandomized()); false is the fixed emulator-standard one.
+    private void hardReset(int ppuPowerOnStatus, int alignmentDots, boolean realConsole) {
+        boolean ramNoise = realConsole;
+        //The cartridge first: the CPU's power-on reads the reset vector through the mapper's power-on banking.
+        if (cartridge != null) cartridge.hardReset(realConsole);
         if (cpu != null) cpu.powerOn();
-        if (ppu != null) ppu.hardReset();
+        if (ppu != null) ppu.hardReset(ppuPowerOnStatus, realConsole ? 0xFF : PPU.POWER_ON_NAMETABLE_FILL);
         if (apu != null) apu.reset();
-        if (cartridge != null) cartridge.hardReset();
         fillPowerOnPattern(ram);
+        if (ramNoise) addPowerOnNoise(ram);
         //Re-pin Memory Inspector "Freeze"s so power cycle doesn't drop them
         for (java.util.Map.Entry<Integer, Byte> entry : frozenRam.entrySet()) ram[entry.getKey()] = entry.getValue();
         controller1 = 0;
@@ -111,6 +168,7 @@ public class Bus {
         strobedThisFrame = false;
         controllerStrobe = false;
         strobeHighSince = 0;
+        runCpuResetSequence(alignmentDots);
         NESEmulator.currentFrame = 0;
     }
 
@@ -133,7 +191,7 @@ public class Bus {
                 bit = controller1 & 0x01;
             } else {
                 bit = controller1Shift & 0x01;
-                controller1Shift = (controller1Shift >> 1) | 0x80;
+                if (!joyReadContinues(0)) controller1Shift = (controller1Shift >> 1) | 0x80;
             }
             return (byte) ((cpuOpenBus() & 0xE0) | bit);
         }
@@ -145,13 +203,18 @@ public class Bus {
                 bit = controller2 & 0x01;
             } else {
                 bit = controller2Shift & 0x01;
-                controller2Shift = (controller2Shift >> 1) | 0x80;
+                if (!joyReadContinues(1)) controller2Shift = (controller2Shift >> 1) | 0x80;
             }
             return (byte) ((cpuOpenBus() & 0xE0) | bit);
         }
-        //5. APU & Direct I/O Registers
-        else if (address >= 0x4000 && address <= 0x4015) {
-            return apu.cpuRead(address);
+        //5. APU & Direct I/O Registers. A few boards decode addresses in here as well (the Rainbow
+        //   answers reads of $4011, which the console itself leaves floating).
+        else if (address >= 0x4000 && address <= 0x401F) {
+            if (cartridge != null && cartridge.watchesIoArea()) {
+                int v = cartridge.cpuRead(address);
+                if (v >= 0) return (byte) v;
+            }
+            if (address <= 0x4015) return apu.cpuRead(address);
         }
         //6. Cartridge space ($4020-$FFFF): the board answers -1 where it has no chip select
         //   (NROM's $6000-$7FFF, an absent MMC5 RAM chip...), which falls to open bus.

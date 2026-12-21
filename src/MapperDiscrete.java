@@ -8,10 +8,20 @@ import java.io.IOException;
 
 //Mapper 0: NROM-128/NROM-256 (and Family BASIC's NROM with 2-8KB of work RAM)
 class MapperNROM extends Mapper {
-    @Override public String name() { return prgRom.length > 16384 ? "NROM-256" : "NROM-128"; }
+    //NROM-368 (homebrew): 46KB of PRG visible at $4800-$FFFF; the image stores it as three 16KB units laid
+    //over $4000-$FFFF, of which the console's own registers hide the first 2KB.
+    private boolean nrom368() { return prgRom.length == 49152; }
+    @Override public String name() { return nrom368() ? "NROM-368" : prgRom.length > 16384 ? "NROM-256" : "NROM-128"; }
+    @Override public int cpuRead(int addr) {
+        if (nrom368()) return addr >= 0x4800 ? prgRom[addr - 0x4000] & 0xFF : -1;
+        return super.cpuRead(addr);
+    }
     @Override public void reset() {
-        setPrg16k(0, 0);
-        setPrg16k(1, 1); //wraps to bank 0 on NROM-128, mirroring $8000 at $C000
+        if (nrom368()) { for (int i = 0; i < 4; i++) prgOffset[i] = 0x4000 + i * 8192; }
+        else {
+            setPrg16k(0, 0);
+            setPrg16k(1, 1); //wraps to bank 0 on NROM-128, mirroring $8000 at $C000
+        }
         setChr8k(0);
         setMirroring(cart.headerMirroring());
     }

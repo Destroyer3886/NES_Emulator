@@ -43,6 +43,16 @@ public abstract class Mapper {
     //the PRG/CHR slot tables rebuilt from them.
     public abstract void reset();
 
+    //Reset button. The cartridge connector carries no reset line, so nearly every board keeps its state;
+    //only boards that detect the CPU's reset sequence themselves react.
+    public void softReset() {}
+
+    //The cartridge is being taken out: let go of anything outside the emulation (network connections)
+    public void powerOff() {}
+
+    //True for boards that also answer reads below $4020 (inside the console's own register area)
+    public boolean watchesIoArea() { return false; }
+
     public abstract String name();
 
     //---- bank helpers --------------------------------------------------------------

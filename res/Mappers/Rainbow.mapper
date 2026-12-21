@@ -1,0 +1,612 @@
+// Rainbow (RNBW) - Broke Studio's homebrew board, NES 2.0 mapper 682.
+// Written from the board's own documentation: res/rainbow-net-master/NES/mapper-doc.md (mapper version 1).
+//
+// Covered: every PRG/PRG-RAM/CHR banking mode, FPGA-RAM (CPU side, pattern tables, nametables, auto reader/writer),
+// nametable chip select + fill-mode, Attribute / Background / Sprite Extended Modes, Window Split, the scanline IRQ
+// (latch, offset, in-frame / HBlank flags, jitter counter), the CPU cycle IRQ, cycle parity, NMI/IRQ vector
+// redirection, the generated OAM routines at $4280/$4282, the two pulse + saw audio channels with IPCM through
+// $4011, reset detection, PRG/CHR flash commands (erase, program, unlock bypass, chip ID), and the Wi-Fi chip's
+// registers ($4190-$4194). The chip itself - the Rainbow Net protocol, the server connection - is the emulator's
+// (esp_send / esp_receive); with Wi-Fi switched off in the emulator's settings it always looks idle: nothing is
+// ever received and a sent message vanishes.
+//
+// Not covered: the EPSM sound module, and keeping flashed data after the power is cycled.
+
+mapper 682
+name "Rainbow"
+
+prg_ram 32K
+chr_ram 32K
+ram fpga[8K]            // FPGA-RAM: first 4K shared with the PPU, last 2K always at $4800-$4FFF
+ram flash_id[256]       // what a flash chip answers in autoselect mode
+
+const VERSION = $21;    // $4160: platform 1 (emulator), mapper version 1
+
+// ---- PRG ---------------------------------------------------------------------------------------------------
+var prg_mode, ram_mode;             // $4100
+var prg_hi[10], prg_lo[10];         // [0..1] = $4106-7 / $4116-7 ($6000 area), [2..9] = $4108-F / $4118-F ($8000 area)
+var fpga_bank;                      // $4115
+
+// ---- CHR and nametables --------------------------------------------------------------------------------------
+var chr_ctrl;                       // $4120  CCSW.BBB
+var bg_ext_hi;                      // $4121
+var fill_tile, fill_attr;           // $4124-5
+var nt_bank[5] = {0, 0, 1, 1, 0};   // $4126-9, [4] = $412E (window)
+var nt_ctrl[5] = {0, 0, 0, 0, $80}; // $412A-D, [4] = $412F (window)
+var chr_hi[16], chr_lo[16];         // $4130-F / $4140-F
+var special;                        // any mode that needs the PPU fetches inspected one by one
+
+// ---- scanline IRQ and the PPU bus watcher --------------------------------------------------------------------
+var irq_latch, irq_enable, irq_pending, irq_offset = 135, jitter;
+var last_addr = -1, nt_repeat, idle, in_frame, hblank;
+var scanline = -1;                  // -1 while the pre-render line is being fetched
+var fetch_n;                        // PPU reads since the scanline started (4 per tile, 170 per line)
+var t_ctrl, t_ext, t_win, t_off, t_fine;    // the background tile being fetched
+
+// ---- CPU cycle IRQ -------------------------------------------------------------------------------------------
+var parity;
+var cyc_latch, cyc_count, cyc_ctrl, cyc_pending;    // cyc_ctrl = .....IAE
+
+// ---- misc ----------------------------------------------------------------------------------------------------
+var fpga_addr, fpga_inc;            // $415C-E
+var vec_ctrl, nmi_vec, irq_vec;     // $416B-F
+var win_x1, win_x2, win_y1, win_y2, win_scroll_x, win_scroll_y;     // $4170-5
+var wifi_ctrl, wifi_rx_page, wifi_tx_page;      // $4190 (......IE), $4193, $4194
+var wifi_rx;                                    // a received message is waiting in FPGA-RAM for the game to acknowledge
+
+// ---- sprites -------------------------------------------------------------------------------------------------
+var spr_bank[64], spr_hi;           // $4200-$423F, $4240
+var oam_slow_page = 7, oam_ext_page = 6, oam_limit;     // $4241-3
+var oam_proc, oam_proc_last;        // which generated routine the CPU is running (1 = slow update, 2 = ext update)
+var ppu_ctrl, oam_addr, oam[256];   // what the board has seen written to $2000/$2003/$2004
+var spr_slot[8];                    // OAM index of each sprite fetched on this scanline, -1 = none
+
+// ---- audio (VRC6-style) --------------------------------------------------------------------------------------
+var p1_ctrl, p1_freq, p1_on, p1_timer, p1_step;
+var p2_ctrl, p2_freq, p2_on, p2_timer, p2_step;
+var saw_rate, saw_freq, saw_on, saw_timer, saw_step, saw_acc;
+var snd_out, snd_master = 15, snd_mix;
+
+// ---- flash command state: [0] = PRG-ROM, [1] = CHR-ROM ------------------------------------------------------
+var fl_state[2];
+
+
+// =============================================== banking =======================================================
+
+func map_high(addr, len, r) {
+    var bank = ((prg_hi[r] & 7) << 8) | prg_lo[r];
+    if (prg_hi[r] & $80) map_cpu(addr, len, prg_ram, bank * len);
+    else map_cpu(addr, len, prg_rom, bank * len);
+}
+
+func map_low(addr, len, r) {
+    var bank = ((prg_hi[r] & 7) << 8) | prg_lo[r];
+    var sel = prg_hi[r] >> 6;
+    if (sel == 3) map_cpu(addr, len, fpga, len == 8K ? 0 : (bank & 1) * 4K);
+    else if (sel == 2) map_cpu(addr, len, prg_ram, bank * len);
+    else map_cpu(addr, len, prg_rom, bank * len);
+}
+
+func update_prg() {
+    if (ram_mode) { map_low($6000, 4K, 0); map_low($7000, 4K, 1); }
+    else map_low($6000, 8K, 0);
+
+    switch (prg_mode) {
+        case 0: map_high($8000, 32K, 2);
+        case 1: map_high($8000, 16K, 2); map_high($C000, 16K, 6);
+        case 2: map_high($8000, 16K, 2); map_high($C000, 8K, 6); map_high($E000, 8K, 8);
+        case 3: map_high($8000, 8K, 2); map_high($A000, 8K, 4); map_high($C000, 8K, 6); map_high($E000, 8K, 8);
+        default: for (var i = 0; i < 8; i++) map_high($8000 + i * 4K, 4K, 2 + i);
+    }
+    map_cpu($5000, 4K, fpga, fpga_bank * 4K);
+    show_flash_id();
+}
+
+func update_chr() {
+    var sel = chr_ctrl >> 6;
+    if (sel == 2) {                 // FPGA-RAM: its first 4K, twice
+        map_ppu($0000, 4K, fpga, 0);
+        map_ppu($1000, 4K, fpga, 0);
+    } else if (sel == 3) {          // CIRAM: 2K, four times
+        for (var i = 0; i < 4; i++) map_ppu(i * 2K, 2K, ciram, 0);
+    } else {                        // mode m: 2^m banks of 8K / 2^m each
+        var chip = sel ? chr_ram : chr_rom;
+        var mode = min(chr_ctrl & 7, 4);
+        var len = 8K >> mode;
+        for (var i = 0; i < (1 << mode); i++) map_ppu(i * len, len, chip, ((chr_hi[i] << 8) | chr_lo[i]) * len);
+    }
+    show_flash_id();
+}
+
+func update_nt() {
+    for (var i = 0; i < 4; i++) {
+        var a = $2000 + i * 1K;
+        switch (nt_ctrl[i] >> 6) {
+            case 0: map_ppu(a, 1K, ciram, (nt_bank[i] & 1) * 1K);
+            case 1: map_ppu(a, 1K, chr_ram, nt_bank[i] * 1K);
+            case 2: map_ppu(a, 1K, fpga, (nt_bank[i] & 3) * 1K);
+            default: map_ppu(a, 1K, chr_rom, nt_bank[i] * 1K);
+        }
+    }
+    update_special();
+}
+
+func update_special() {
+    special = (chr_ctrl & $30) || ((nt_ctrl[0] | nt_ctrl[1] | nt_ctrl[2] | nt_ctrl[3]) & $23);
+}
+
+func update_irq() {
+    irq((irq_pending && irq_enable) || (cyc_pending && (cyc_ctrl & 1)) || (wifi_rx && (wifi_ctrl & 2)));
+}
+
+// The Wi-Fi chip hands over one message at a time: the next one is copied into the RX page of FPGA-RAM only
+// once the game has acknowledged the last
+func wifi_poll() {
+    if ((wifi_ctrl & 1) && !wifi_rx && esp_receive(fpga, $1800 + (wifi_rx_page << 8))) {
+        wifi_rx = 1;
+        update_irq();
+    }
+}
+
+// Acknowledge the CPU cycle IRQ: the "enable after acknowledge" bit becomes the enable bit
+func cyc_ack() {
+    cyc_pending = 0;
+    cyc_ctrl = (cyc_ctrl & 6) | ((cyc_ctrl >> 1) & 1);
+    update_irq();
+}
+
+func update_audio() {
+    var mix = 0;
+    if (p1_on && ((p1_ctrl & $80) || p1_step <= ((p1_ctrl >> 4) & 7))) mix += p1_ctrl & 15;
+    if (p2_on && ((p2_ctrl & $80) || p2_step <= ((p2_ctrl >> 4) & 7))) mix += p2_ctrl & 15;
+    if (saw_on) mix += saw_acc >> 3;
+    snd_mix = mix;                                      // six bits: what IPCM hands back through $4011
+    audio((snd_out & 3) ? mix * snd_master * 43 : 0);   // EXP6 / EXP9 output, about as loud as a VRC6
+}
+
+// The registers the board forces on power-up and whenever it sees the CPU being reset
+func init_registers() {
+    prg_mode = 0; ram_mode = 0;
+    prg_hi[2] = 0; prg_lo[2] = 0;
+    chr_ctrl = 0; chr_hi[0] = 0; chr_lo[0] = 0;
+    nt_bank[0] = 0; nt_bank[1] = 0; nt_bank[2] = 1; nt_bank[3] = 1; nt_bank[4] = 0;
+    nt_ctrl[0] = 0; nt_ctrl[1] = 0; nt_ctrl[2] = 0; nt_ctrl[3] = 0; nt_ctrl[4] = $80;
+    oam_slow_page = 7; oam_ext_page = 6; oam_proc = 0;
+    irq_enable = 0; irq_pending = 0; irq_offset = 135;
+    cyc_ctrl = 0; cyc_pending = 0;
+    vec_ctrl = 0;
+    wifi_ctrl = 0; wifi_rx = 0;
+    snd_out = 0; snd_master = 15;
+    update_prg();
+    update_chr();
+    update_nt();
+    update_irq();
+    update_audio();
+}
+
+on reset {
+    map_cpu($4800, 2K, fpga, $1800);
+    flash_id[$00] = $01;        // manufacturer: Cypress
+    flash_id[$02] = $7E;        // device: S29GL064S, uniform 64K sectors
+    flash_id[$1C] = $0C;
+    flash_id[$1E] = $01;
+    init_registers();
+}
+
+on soft_reset {
+    init_registers();
+}
+
+
+// =============================================== registers =====================================================
+
+on cpu_write $4100..$427F (addr, value) {
+    switch (addr) {
+        case $4100: prg_mode = value & 7; ram_mode = value >> 7; update_prg();
+        case $4106..$410F: prg_hi[addr - $4106] = value; update_prg();
+        case $4115: fpga_bank = value & 1; update_prg();
+        case $4116..$411F: prg_lo[addr - $4116] = value; update_prg();
+
+        case $4120: chr_ctrl = value; update_chr(); update_special();
+        case $4121: bg_ext_hi = value & $1F;
+        case $4124: fill_tile = value;
+        case $4125: fill_attr = value & 3;
+        case $4126..$4129: nt_bank[addr - $4126] = value; update_nt();
+        case $412A..$412D: nt_ctrl[addr - $412A] = value; update_nt();
+        case $412E: nt_bank[4] = value;
+        case $412F: nt_ctrl[4] = (value & $3F) | $80;      // the window nametable is always FPGA-RAM
+        case $4130..$413F: chr_hi[addr - $4130] = value & $3F; update_chr();
+        case $4140..$414F: chr_lo[addr - $4140] = value; update_chr();
+
+        case $4150: irq_latch = value;
+        case $4151: irq_enable = 1; update_irq();
+        case $4152: irq_enable = 0; irq_pending = 0; update_irq();
+        case $4153: irq_offset = max(1, min(value, 170));
+        case $4157: parity = 0;
+
+        case $4158: cyc_latch = (cyc_latch & $00FF) | (value << 8);
+        case $4159: cyc_latch = (cyc_latch & $FF00) | value;
+        case $415A:
+            cyc_pending = 0;
+            cyc_ctrl = value & 7;
+            if (value & 1) cyc_count = cyc_latch;
+            update_irq();
+        case $415B: cyc_ack();
+
+        case $415C: fpga_addr = (fpga_addr & $00FF) | ((value & $1F) << 8);
+        case $415D: fpga_addr = (fpga_addr & $1F00) | value;
+        case $415E: fpga_inc = value;
+        case $415F: fpga[fpga_addr] = value; fpga_addr = (fpga_addr + fpga_inc) & $1FFF;
+
+        case $416B: vec_ctrl = value & 3;
+        case $416C: nmi_vec = (nmi_vec & $00FF) | (value << 8);
+        case $416D: nmi_vec = (nmi_vec & $FF00) | value;
+        case $416E: irq_vec = (irq_vec & $00FF) | (value << 8);
+        case $416F: irq_vec = (irq_vec & $FF00) | value;
+
+        case $4170: win_x1 = value & $1F;
+        case $4171: win_x2 = value & $1F;
+        case $4172: win_y1 = value;
+        case $4173: win_y2 = value;
+        case $4174: win_scroll_x = value & $1F;
+        case $4175: win_scroll_y = min(value, 239);
+
+        case $4190:
+            wifi_ctrl = value & 3;
+            if (!(value & 1)) wifi_rx = 0;      // switching the chip off drops the received-message flag
+            update_irq();
+        case $4191: wifi_rx = 0; update_irq();  // acknowledge: the next message may come in
+        case $4192: if (wifi_ctrl & 1) esp_send(fpga, $1800 + (wifi_tx_page << 8));
+        case $4193: wifi_rx_page = value & 7;
+        case $4194: wifi_tx_page = value & 7;
+
+        case $41A0: p1_ctrl = value; update_audio();
+        case $41A1: p1_freq = (p1_freq & $F00) | value;
+        case $41A2:
+            p1_freq = (p1_freq & $0FF) | ((value & 15) << 8);
+            p1_on = value >> 7;
+            if (!p1_on) p1_step = 0;
+            update_audio();
+        case $41A3: p2_ctrl = value; update_audio();
+        case $41A4: p2_freq = (p2_freq & $F00) | value;
+        case $41A5:
+            p2_freq = (p2_freq & $0FF) | ((value & 15) << 8);
+            p2_on = value >> 7;
+            if (!p2_on) p2_step = 0;
+            update_audio();
+        case $41A6: saw_rate = value & $3F;
+        case $41A7: saw_freq = (saw_freq & $F00) | value;
+        case $41A8:
+            saw_freq = (saw_freq & $0FF) | ((value & 15) << 8);
+            saw_on = value >> 7;
+            if (!saw_on) { saw_step = 0; saw_acc = 0; }
+            update_audio();
+        case $41A9: snd_out = value & 7; update_audio();
+        case $41AA: snd_master = value & 15; update_audio();
+
+        case $4200..$423F: spr_bank[addr - $4200] = value;
+        case $4240: spr_hi = value & 7;
+        case $4241: oam_slow_page = value & 7;
+        case $4242: oam_ext_page = value & 7;
+        case $4243: oam_limit = value & $3F;
+    }
+}
+
+on cpu_read $4100..$427F (addr) {
+    switch (addr) {
+        case $4100: return prg_mode | (ram_mode << 7);
+        case $4120: return chr_ctrl;
+        case $4150: return in_frame ? scanline & $FF : $FF;
+        case $4151:
+            var status = (hblank << 7) | (in_frame << 6);
+            irq_pending = 0;                // reading the status acknowledges the scanline IRQ
+            update_irq();
+            return status;
+        case $4154: return jitter;
+        case $4157: return parity << 7;
+        case $415F:
+            var data = fpga[fpga_addr];
+            fpga_addr = (fpga_addr + fpga_inc) & $1FFF;
+            return data;
+        case $4160: return VERSION;
+        case $4161:
+            return ((irq_pending && irq_enable) << 7) | ((cyc_pending && (cyc_ctrl & 1)) << 6) | (wifi_rx && (wifi_ctrl & 2));
+        case $4190: return wifi_ctrl;
+        case $4191:                         // D = a message has arrived, R = more are waiting on the chip
+            wifi_poll();
+            return (wifi_rx << 7) | (((wifi_ctrl & 1) && esp_available()) << 6);
+        case $4192: return $80;             // "data sent": the chip takes a message at once
+    }
+    return open_bus;
+}
+
+// IPCM: with $41A9 bit 2 set, reading $4011 returns the mixed expansion audio for the game to write back.
+// The same read can acknowledge the CPU cycle IRQ.
+on cpu_read $4011 {
+    if (cyc_ctrl & 4) cyc_ack();
+    if (snd_out & 4) return snd_mix << 1;
+}
+
+// NMI / IRQ vector redirection
+on cpu_read $FFFA..$FFFF (addr) {
+    if (vec_ctrl & 1) {
+        if (addr == $FFFA) return nmi_vec & $FF;
+        if (addr == $FFFB) return nmi_vec >> 8;
+    }
+    if (vec_ctrl & 2) {
+        if (addr == $FFFE) return irq_vec & $FF;
+        if (addr == $FFFF) return irq_vec >> 8;
+    }
+}
+
+// Auto-generated OAM procedures. The board feeds the CPU a routine as it executes:
+//   jsr $4280 -> one "LDA #byte / STA $2004" per OAM byte, bytes taken from a page of $4800-$4FFF
+//   jsr $4282 -> one "LDA #bank / STA $42xx" per sprite, banks taken from every 4th byte of a page
+// each ending in RTS after the sprite chosen by $4243 (6 CPU cycles per byte, as the documentation times them).
+on cpu_read $4280..$47FF (addr) {
+    if (addr == $4280) oam_proc = 1;
+    else if (addr == $4282 && !(oam_proc == 1 && oam_proc_last == $4281)) oam_proc = 2;
+    oam_proc_last = addr;
+
+    if (oam_proc == 1) {
+        var k = addr - $4280;
+        var i = k / 5;
+        if (i >= (oam_limit + 1) * 4) return $60;                       // RTS
+        switch (k % 5) {
+            case 0: return $A9;                                         // LDA #
+            case 1: return fpga[$1800 + (oam_slow_page << 8) + i];
+            case 2: return $8D;                                         // STA $2004
+            case 3: return $04;
+            default: return $20;
+        }
+    }
+    if (oam_proc == 2 && addr >= $4282) {
+        var k = addr - $4282;
+        var i = k / 5;
+        if (i > oam_limit) return $60;                                  // RTS
+        switch (k % 5) {
+            case 0: return $A9;                                         // LDA #
+            case 1: return fpga[$1800 + (oam_ext_page << 8) + i * 4];
+            case 2: return $8D;                                         // STA $4200+i
+            case 3: return i;
+            default: return $42;
+        }
+    }
+    return open_bus;
+}
+
+// The board keeps its own copy of OAM by watching the PPU registers (OAM DMA shows up here as 256 writes to $2004)
+on ppu_reg_write (addr, value) {
+    switch (addr) {
+        case $2000: ppu_ctrl = value;
+        case $2003: oam_addr = value;
+        case $2004: oam[oam_addr] = value; oam_addr = (oam_addr + 1) & $FF;
+    }
+}
+
+
+// =============================================== timers and audio ==============================================
+
+on cpu_clock {
+    parity = parity ^ 1;
+    if ((wifi_ctrl & 1) && !wifi_rx) wifi_poll();
+
+    // Three CPU cycles without a PPU read: rendering has stopped (VBlank, or rendering switched off)
+    if (idle > 0) {
+        idle--;
+        if (idle == 0) {
+            in_frame = 0;
+            hblank = 0;
+            last_addr = -1;
+            if (irq_pending) { irq_pending = 0; update_irq(); }
+        }
+    }
+
+    if (irq_pending) jitter = (jitter + 1) & $FF;
+    else jitter = 0;
+
+    if ((cyc_ctrl & 1) && cyc_count != 0) {
+        cyc_count--;
+        if (cyc_count == 0) {
+            cyc_pending = 1;
+            cyc_count = cyc_latch;
+            update_irq();
+        }
+    }
+
+    if (p1_on) {
+        if (p1_timer == 0) { p1_timer = p1_freq; p1_step = (p1_step + 1) & 15; update_audio(); }
+        else p1_timer--;
+    }
+    if (p2_on) {
+        if (p2_timer == 0) { p2_timer = p2_freq; p2_step = (p2_step + 1) & 15; update_audio(); }
+        else p2_timer--;
+    }
+    if (saw_on) {
+        if (saw_timer == 0) {
+            saw_timer = saw_freq;
+            saw_step++;
+            if (saw_step == 14) { saw_step = 0; saw_acc = 0; }
+            else if ((saw_step & 1) == 0) saw_acc = (saw_acc + saw_rate) & $FF;
+            update_audio();
+        } else saw_timer--;
+    }
+}
+
+
+// =============================================== the PPU bus watcher ===========================================
+// Like the MMC5, the board follows rendering purely from what the PPU reads. A scanline starts on the third
+// consecutive read of one nametable address (the two dummy fetches ending a line plus the first fetch of the
+// next); from there every read is counted, which tells the board the tile being fetched: tiles 0-31 are screen
+// columns 2-33, 32-39 the eight sprites of the next line, 40-41 columns 0-1 of the next line.
+
+func in_span(v, a, b) {
+    if (a <= b) return v >= a && v <= b;
+    return v >= a || v <= b;
+}
+
+// The first eight sprites in range, the way the PPU itself picks them
+func eval_sprites() {
+    var h = (ppu_ctrl & $20) ? 16 : 8;
+    var n = 0;
+    for (var i = 0; i < 256 && n < 8; i += 4) {
+        var d = scanline - oam[i];
+        if (d >= 0 && d < h) { spr_slot[n] = i >> 2; n++; }
+    }
+    while (n < 8) { spr_slot[n] = -1; n++; }
+}
+
+on ppu_read (addr) {
+    if (addr >= $2000 && addr == last_addr) {
+        nt_repeat++;
+        if (nt_repeat == 2) {
+            if (in_frame) scanline++;
+            else { in_frame = 1; scanline = 0; }
+            fetch_n = 0;
+            hblank = 0;
+        }
+    } else {
+        nt_repeat = 0;
+        if (idle == 0) { scanline = -1; fetch_n = 0; }   // the bus was quiet: this is the pre-render line starting
+    }
+    last_addr = addr;
+    idle = 3;
+    var n = fetch_n;
+    fetch_n = n + 1;
+
+    if (in_frame) {
+        // Scanline IRQ: offset 1 is the read that started the scanline, each step after it is one more PPU read
+        if (n + 1 == irq_offset && scanline == irq_latch) { irq_pending = 1; update_irq(); }
+        if (n == 128) {                                 // pixel 256: background done, sprite fetches begin
+            hblank = 1;
+            oam_addr = 0;                               // the PPU clears OAMADDR here too
+            if (chr_ctrl & $20) eval_sprites();
+        }
+    }
+    if (!special) return mapped;
+
+    var tile = n >> 2;
+    var phase = n & 3;                                  // 0 nametable, 1 attribute, 2-3 pattern
+
+    // ---- Sprite Extended Mode: every sprite has its own CHR bank ----
+    if (tile >= 32 && tile < 40) {
+        if (phase < 2 || addr >= $2000 || !in_frame || !(chr_ctrl & $20) || (chr_ctrl & $80)) return mapped;
+        var s = spr_slot[tile - 32];
+        if (s < 0) return mapped;
+        var chip = (chr_ctrl & $40) ? chr_ram : chr_rom;
+        if (ppu_ctrl & $20) return peek(chip, (((spr_hi & 3) << 8) | spr_bank[s]) * 8K + (addr & $1FFF));
+        return peek(chip, ((spr_hi << 8) | spr_bank[s]) * 4K + (addr & $0FFF));
+    }
+    if (tile >= 42) return mapped;                      // the dummy nametable fetches ending the line
+    if (!in_frame && (tile < 40 || scanline != -1)) return mapped;
+
+    // ---- background tile ----
+    if (phase == 0) {
+        if (addr < $2000) return mapped;
+        var nt = (addr >> 10) & 3;
+        t_off = addr & $3FF;
+        t_win = 0;
+        if (chr_ctrl & $10) {
+            // Window Split: inside the window the tile comes from the window nametable, addressed by the
+            // tile's position on the screen plus the window's own scroll
+            var col = tile >= 40 ? tile - 40 : tile + 2;
+            var y = tile >= 40 ? scanline + 1 : scanline;
+            if (col < 32 && y < 240 && in_span(col, win_x1, win_x2) && in_span(y, win_y1, win_y2)) {
+                var sy = (y + win_scroll_y) % 240;
+                nt = 4;
+                t_win = 1;
+                t_off = ((sy >> 3) << 5) | ((col + win_scroll_x) & 31);
+                t_fine = sy & 7;
+            }
+        }
+        t_ctrl = nt_ctrl[nt];
+        if (t_ctrl & 3) t_ext = fpga[((t_ctrl >> 2) & 3) * 1K + t_off];     // this tile's extended byte: AABBBBBB
+        if (t_ctrl & $20) return fill_tile;
+        if (t_win) return fpga[(nt_bank[4] & 3) * 1K + t_off];
+        return mapped;
+    }
+    if (phase == 1) {
+        // The PPU picks two of the byte's bits by tile position, so a palette is repeated in all four pairs
+        if (t_ctrl & $20) return fill_attr * $55;
+        if (t_ctrl & 1) return (t_ext >> 6) * $55;
+        if (t_win) {
+            var at = fpga[(nt_bank[4] & 3) * 1K + $3C0 + ((t_off >> 4) & $38) + ((t_off >> 2) & 7)];
+            return ((at >> (((t_off >> 4) & 4) | (t_off & 2))) & 3) * $55;
+        }
+        return mapped;
+    }
+    if (addr >= $2000) return mapped;
+    var a = t_win ? (addr & $FFF8) | t_fine : addr;     // the window scrolls vertically on its own
+    if ((t_ctrl & 2) && !(chr_ctrl & $80)) {
+        // Background Extended Mode: a 4K bank per tile
+        return peek((chr_ctrl & $40) ? chr_ram : chr_rom, ((bg_ext_hi << 6) | (t_ext & $3F)) * 4K + (a & $0FFF));
+    }
+    if (t_win) return ppu_mapped(a);
+    return mapped;
+}
+
+
+// =============================================== self-flashing =================================================
+// PRG-ROM and CHR-ROM are flash chips taking S29GL064S-style commands at $AAA/$555: sector erase, chip erase,
+// byte program, unlock bypass and autoselect (chip ID). Erases and programs happen at once here, so the
+// "wait until the read is stable" loop games run afterwards passes straight away.
+// The factory ROM contents return when the console is powered off and on.
+
+const FL_IDLE = 0, FL_ERASE = 5, FL_PROGRAM = 6, FL_BYPASS = 7, FL_BYPASS_PROGRAM = 8, FL_BYPASS_RESET = 9,
+      FL_BYPASS_ERASE = 10, FL_ID = 11;
+
+func flash(n, chip, off, value) {
+    var a = off & $FFF;
+    var st = fl_state[n];
+    var next = FL_IDLE;
+    switch (st) {
+        case 0: if (a == $AAA && value == $AA) next = 1;
+        case 1: if (a == $555 && value == $55) next = 2;
+        case 2:
+            if (a == $AAA) {
+                if (value == $80) next = 3;
+                else if (value == $A0) next = FL_PROGRAM;
+                else if (value == $20) next = FL_BYPASS;
+                else if (value == $90) next = FL_ID;
+            }
+        case 3: if (a == $AAA && value == $AA) next = 4;
+        case 4: if (a == $555 && value == $55) next = FL_ERASE;
+        case FL_ERASE, FL_BYPASS_ERASE:
+            if (value == $30) fill(chip, off & ~$FFFF, 64K, $FF);       // one 64K sector
+            else if (value == $10) fill(chip, 0, $7FFFFFFF, $FF);       // the whole chip
+            if (st == FL_BYPASS_ERASE) next = FL_BYPASS;
+        case FL_PROGRAM: poke(chip, off, peek(chip, off) & value);      // programming can only clear bits
+        case FL_BYPASS:                                                 // unlocked: commands need no $AA/$55 prefix
+            next = FL_BYPASS;
+            if (value == $A0) next = FL_BYPASS_PROGRAM;
+            else if (value == $80) next = FL_BYPASS_ERASE;
+            else if (value == $90) next = FL_BYPASS_RESET;
+        case FL_BYPASS_PROGRAM: poke(chip, off, peek(chip, off) & value); next = FL_BYPASS;
+        case FL_BYPASS_RESET: next = FL_IDLE;
+        case FL_ID: if (value != $F0) next = FL_ID;
+    }
+    fl_state[n] = next;
+    if ((st == FL_ID) != (next == FL_ID)) {         // entering or leaving autoselect changes what the chip reads as
+        if (n == 0) update_prg(); else update_chr();
+    }
+}
+
+// In autoselect mode a flash chip answers with its ID instead of its contents, wherever it is mapped
+func show_flash_id() {
+    if (fl_state[0] == FL_ID) {
+        for (var p = $6000; p < $10000; p += 256) if (cpu_chip(p) == prg_rom) map_cpu(p, 256, flash_id, 0, 0);
+    }
+    if (fl_state[1] == FL_ID) {
+        for (var q = 0; q < $2000; q += 256) if (ppu_chip(q) == chr_rom) map_ppu(q, 256, flash_id, 0, 0);
+    }
+}
+
+on cpu_write $6000..$FFFF (addr, value) {
+    var c = cpu_chip(addr);
+    if (c == prg_rom || c == flash_id) flash(0, prg_rom, cpu_offset(addr), value);
+}
+
+on ppu_write $0000..$1FFF (addr, value) {
+    var c = ppu_chip(addr);
+    if (c == chr_rom || c == flash_id) flash(1, chr_rom, ppu_offset(addr), value);
+}

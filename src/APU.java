@@ -119,6 +119,7 @@ public class APU {
 
         void writeReg0(int val) {
             duty = (val >> 6) & 0x03;
+            noteHaltWrite(isPulse1 ? 0 : 1, lengthHalt);
             lengthHalt = (val & 0x20) != 0;
             envelope.writeControl(val);
         }
@@ -135,7 +136,7 @@ public class APU {
 
         void writeReg3(int val) {
             timerPeriod = (timerPeriod & 0x00FF) | ((val & 0x07) << 8);
-            if (enabled) lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+            if (enabled) noteLengthReload(isPulse1 ? 0 : 1, LENGTH_TABLE[(val >> 3) & 0x1F], lengthCounter);
             envelope.start = true;
             //Hardware restarts the sequencer phase on $4003/$4007 writes; without this two
             //pulses on the same note (SMB/SMB3 timer countdown) can partially cancel.
@@ -175,7 +176,7 @@ public class APU {
         }
 
         void clockLength() {
-            if (!lengthHalt && lengthCounter > 0) lengthCounter--;
+            if (!haltForClock(isPulse1 ? 0 : 1, lengthHalt) && lengthCounter > 0) lengthCounter--;
         }
 
         int output() {
@@ -198,6 +199,7 @@ public class APU {
         int lengthCounter;
 
         void writeReg0(int val) {
+            noteHaltWrite(2, controlFlag);
             controlFlag = (val & 0x80) != 0;
             linearReloadValue = val & 0x7F;
         }
@@ -206,7 +208,7 @@ public class APU {
 
         void writeReg3(int val) {
             timerPeriod = (timerPeriod & 0x00FF) | ((val & 0x07) << 8);
-            if (enabled) lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+            if (enabled) noteLengthReload(2, LENGTH_TABLE[(val >> 3) & 0x1F], lengthCounter);
             linearReloadFlag = true;
         }
 
@@ -226,7 +228,7 @@ public class APU {
         }
 
         void clockLength() {
-            if (!controlFlag && lengthCounter > 0) lengthCounter--;
+            if (!haltForClock(2, controlFlag) && lengthCounter > 0) lengthCounter--;
         }
 
         int output() { return TRIANGLE_SEQUENCE[sequencePos]; }
@@ -247,6 +249,7 @@ public class APU {
         int lengthCounter;
 
         void writeReg0(int val) {
+            noteHaltWrite(3, lengthHalt);
             lengthHalt = (val & 0x20) != 0;
             envelope.writeControl(val);
         }
@@ -257,7 +260,7 @@ public class APU {
         }
 
         void writeReg3(int val) {
-            if (enabled) lengthCounter = LENGTH_TABLE[(val >> 3) & 0x1F];
+            if (enabled) noteLengthReload(3, LENGTH_TABLE[(val >> 3) & 0x1F], lengthCounter);
             envelope.start = true;
         }
 
@@ -276,7 +279,7 @@ public class APU {
         void clockEnvelope() { envelope.clock(); }
 
         void clockLength() {
-            if (!lengthHalt && lengthCounter > 0) lengthCounter--;
+            if (!haltForClock(3, lengthHalt) && lengthCounter > 0) lengthCounter--;
         }
 
         int output() {
@@ -593,6 +596,7 @@ public class APU {
         int outputCount;
         boolean fiveStepMode, irqInhibit, frameIrqFlag;
         int frameCycle, resetDelay;
+        int[] lenReloadPending, lenReloadPrev, lenHaltOld;
         boolean apuCycleToggle;
         PulseState pulse1, pulse2;
         TriangleState triangle;
@@ -608,6 +612,7 @@ public class APU {
         s.fiveStepMode = fiveStepMode; s.irqInhibit = irqInhibit; s.frameIrqFlag = frameIrqFlag;
         s.frameCycle = frameCycle; s.resetDelay = resetDelay;
         s.apuCycleToggle = apuCycleToggle;
+        s.lenReloadPending = lenReloadPending.clone(); s.lenReloadPrev = lenReloadPrev.clone(); s.lenHaltOld = lenHaltOld.clone();
         s.pulse1 = snapshotPulse(pulse1);
         s.pulse2 = snapshotPulse(pulse2);
         s.triangle = snapshotTriangle(triangle);
@@ -623,6 +628,8 @@ public class APU {
         fiveStepMode = s.fiveStepMode; irqInhibit = s.irqInhibit; frameIrqFlag = s.frameIrqFlag;
         frameCycle = s.frameCycle; resetDelay = s.resetDelay;
         apuCycleToggle = s.apuCycleToggle;
+        System.arraycopy(s.lenReloadPending, 0, lenReloadPending, 0, 4); System.arraycopy(s.lenReloadPrev, 0, lenReloadPrev, 0, 4);
+        System.arraycopy(s.lenHaltOld, 0, lenHaltOld, 0, 4);
         restorePulse(pulse1, s.pulse1);
         restorePulse(pulse2, s.pulse2);
         restoreTriangle(triangle, s.triangle);
@@ -636,6 +643,11 @@ public class APU {
     private Noise noise = new Noise();
     private Dmc dmc = new Dmc();
 
+    //At power-on and reset the frame counter behaves as if $4017 had been written 9-12 CPU cycles before the
+    //first instruction runs (blargg apu_reset "4017_timing" measures 9 on a cold console; blargg_apu
+    //"09.reset_timing"). The CPU here starts on the reset vector at once, so the sequencer is given the head start.
+    private static final int RESET_FRAME_PHASE = 5;
+
     //Full power-on reset. Only used by TAS Maker's replay-from-power-on seeking.
     public void reset() {
         pulse1 = new Pulse(true);
@@ -647,7 +659,8 @@ public class APU {
         irqInhibit = false;
         frameIrqFlag = false;
         frameIrqClearAfterCycle = -1;
-        frameCycle = 0;
+        frameCycle = RESET_FRAME_PHASE;
+        clearLengthWrites();
         resetDelay = 0;
         apuCycleToggle = false;
         sampleCycleAccumulator = 0;
@@ -670,7 +683,8 @@ public class APU {
         frameIrqFlag = false;
         frameIrqClearAfterCycle = -1;
         frameIrqAssertPending = false;
-        frameCycle = 0;
+        frameCycle = RESET_FRAME_PHASE;
+        clearLengthWrites();
         resetDelay = 0;
         apuCycleToggle = false;
         updateIrqLine();
@@ -685,6 +699,41 @@ public class APU {
     private int frameCycle = 0;
     private int resetDelay = 0;
     private boolean apuCycleToggle = false;
+
+    //A register write and a length clock on the same CPU cycle resolve clock-first: the clock still sees the old
+    //halt flag, and a reload is dropped if that clock changed a non-zero counter (blargg_apu "10.len_halt_timing",
+    //"11.len_reload_timing"). The frame sequencer step that coincides with a write runs in the next clock() call,
+    //so writes are parked here (indexed pulse1, pulse2, triangle, noise) until that step is done.
+    private final int[] lenReloadPending = {-1, -1, -1, -1};
+    private final int[] lenReloadPrev = new int[4];
+    private final int[] lenHaltOld = {-1, -1, -1, -1};
+
+    private void noteHaltWrite(int ch, boolean oldHalt) {
+        if (lenHaltOld[ch] < 0) lenHaltOld[ch] = oldHalt ? 1 : 0;
+    }
+    private void noteLengthReload(int ch, int value, int current) {
+        lenReloadPending[ch] = value;
+        lenReloadPrev[ch] = current;
+    }
+    private boolean haltForClock(int ch, boolean current) {
+        return lenHaltOld[ch] >= 0 ? lenHaltOld[ch] == 1 : current;
+    }
+    private int resolveReload(int ch, int counter, boolean enabled) {
+        int v = lenReloadPending[ch];
+        lenReloadPending[ch] = -1;
+        lenHaltOld[ch] = -1;
+        return (v >= 0 && enabled && counter == lenReloadPrev[ch]) ? v : counter;
+    }
+    private void resolveLengthWrites() {
+        pulse1.lengthCounter = resolveReload(0, pulse1.lengthCounter, pulse1.enabled);
+        pulse2.lengthCounter = resolveReload(1, pulse2.lengthCounter, pulse2.enabled);
+        triangle.lengthCounter = resolveReload(2, triangle.lengthCounter, triangle.enabled);
+        noise.lengthCounter = resolveReload(3, noise.lengthCounter, noise.enabled);
+    }
+    private void clearLengthWrites() {
+        java.util.Arrays.fill(lenReloadPending, -1);
+        java.util.Arrays.fill(lenHaltOld, -1);
+    }
 
     private void clockQuarterFrame() {
         pulse1.clockEnvelope();
@@ -741,6 +790,7 @@ public class APU {
             frameCycle++;
             stepFrameSequencer();
         }
+        resolveLengthWrites();
 
         //Triangle/DMC clocked off raw CPU clock; pulse/noise use divide-by-2 APU cycle.
         triangle.clockTimer();

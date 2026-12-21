@@ -35,15 +35,13 @@ public final class MovieImporter {
     public static final long POWER_BIT = 1L << 41;
 
     //How a foreign movie's frame numbering maps onto this emulator's rows: movie frame N is applied on row
-    //N + offset (negative = the movie's first frames are dropped). Games boot later in the other emulators
-    //than here, because this PPU powers on with the VBlank flag already set (as consoles usually do) and so
-    //the usual "wait for two VBlanks" boot code gets its first one for free: NesHawk is 1 frame behind,
-    //FCEUX 2 (the same frames the "R08 to Movie" exports pad with). The BizHawk value is verified against
-    //the per-frame savestates inside real .tasproj files: with -1 the console RAM matches BizHawk's on every
-    //frame of whole SMB1 / SMB3 movies, with 0 every input reaches the game one frame late and the movie
-    //desyncs as soon as the RNG or frame counter matters.
-    public static final int BIZHAWK_FRAME_OFFSET = -1;
-    public static final int FCEUX_FRAME_OFFSET = -2;
+    //N + offset (negative = the movie's first frames are dropped). This emulator's movie power-on state is
+    //NesHawk's (see Bus.hardReset()), so a BizHawk movie maps straight across: verified against the per-frame
+    //savestates inside real .tasproj files, where the console RAM matches BizHawk's on every frame of whole
+    //SMB1 / SMB3 movies. FCEUX counts one more frame before a game boots (the frame the "R08 to Movie" .fm2
+    //export pads with).
+    public static final int BIZHAWK_FRAME_OFFSET = 0;
+    public static final int FCEUX_FRAME_OFFSET = -1;
 
     public static final String[] EXTENSIONS = {"fm2", "fm3", "bk2", "tasproj"};
 

@@ -491,10 +491,10 @@ public class CPU {
             dmcDummyReadAddr = oamFrozenAddr;
             stallCycles = 1;
             oamDmaStall = true;
-        } else {
-            //Nothing pending - resume fetching next opcode immediately.
-            pollInterrupts();
         }
+        //No interrupt re-poll here: the poll that decides what follows the DMA already happened on the $4014
+        //write cycle, so an IRQ arriving mid-DMA is only seen by the next instruction's own poll (blargg
+        //cpu_interrupts_v2 "4-irq_and_dma").
     }
 
     //Called once per cycle to decide whether a pending DMC request can start
@@ -840,10 +840,7 @@ public class CPU {
         //Re-poll as RDY goes high after OAM DMA so an IRQ raised mid-DMA isn't missed; not after
         //a DMC halt, which would expose an IRQ one instruction early (AccuracyCoin Interrupt
         //Flag Latency test 8).
-        if (stallCycles == 0 && oamDmaStall) {
-            oamDmaStall = false;
-            pollInterrupts();
-        }
+        if (stallCycles == 0 && oamDmaStall) oamDmaStall = false;
         totalCycles++;
         dmcParityCycles++;
         if (bus != null) bus.cpuCycle();

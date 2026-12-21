@@ -216,6 +216,9 @@ public class NESEmulator extends JFrame implements Runnable {
         tasSavestateInterval = Math.max(1, Math.min(3600, settings.getInt("tas.savestateInterval", tasSavestateInterval)));
         tasShowPort2 = settings.getBoolean("tas.showPort2", false);
         tasShowCommands = settings.getBoolean("tas.showCommands", false);
+        //Cartridge Wi-Fi: nothing goes online unless this setting, and by default the user each time, says so
+        NetAccess.setMode(NetAccess.parseMode(settings.getString("wifi.mode", "ASK")));
+        NetAccess.setPrompt(this::askWifiPermission);
 
         setJMenuBar(createMenuBar());
         setLayout(new BorderLayout());
@@ -2513,6 +2516,7 @@ public class NESEmulator extends JFrame implements Runnable {
             //Port devices ride along so a Zapper movie replays with the Zapper on the same port.
             writer.println("#port1=" + (bus.isZapperOnPort(1) ? "Zapper" : "Controller"));
             writer.println("#port2=" + (bus.isZapperOnPort(2) ? "Zapper" : "Controller"));
+            writer.println("#powerOn=" + TAS_POWER_ON_VERSION);
             for (long bits : tasInputs) writer.println(bits);
         } catch (java.io.IOException ex) {
             JOptionPane.showMessageDialog(tasDialog, "Failed to save TAS: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
@@ -2529,8 +2533,23 @@ public class NESEmulator extends JFrame implements Runnable {
         Boolean zapperPort2 = null;
     }
 
+    //Which power-on state a .tas was made against (its "#powerOn=" header line). 1, or no line: the PPU's VBlank
+    //flag came up set, so games booted one frame sooner. 2: the VBlank flag comes up clear, as in other emulators
+    //(see Bus.hardReset()).
+    private static final int TAS_POWER_ON_VERSION = 2;
+
+    //Re-times a .tas made against the old power-on state: every boot now takes one frame longer, so one blank
+    //frame goes in at power-on and after every recorded power cycle.
+    private static void shiftForLaterBoot(List<Long> inputs) {
+        for (int i = inputs.size() - 1; i >= 1; i--) {
+            if ((inputs.get(i) & TAS_POWER_BIT) != 0) inputs.add(i + 1, 0L);
+        }
+        inputs.add(0, 0L);
+    }
+
     private static TasFile readTasFile(File file) throws java.io.IOException, NumberFormatException {
         TasFile result = new TasFile();
+        int powerOnVersion = 1;
         try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader(file))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -2540,11 +2559,13 @@ public class NESEmulator extends JFrame implements Runnable {
                     String lower = line.substring(1).trim().toLowerCase();
                     if (lower.startsWith("port1=")) result.zapperPort1 = lower.endsWith("zapper");
                     else if (lower.startsWith("port2=")) result.zapperPort2 = lower.endsWith("zapper");
+                    else if (lower.startsWith("poweron=")) powerOnVersion = Integer.parseInt(lower.substring(8).trim());
                     continue;
                 }
                 result.inputs.add(Long.parseLong(line));
             }
         }
+        if (powerOnVersion < TAS_POWER_ON_VERSION && !result.inputs.isEmpty()) shiftForLaterBoot(result.inputs);
         return result;
     }
 
@@ -2900,8 +2921,8 @@ public class NESEmulator extends JFrame implements Runnable {
         //BizHawk splits the LogKey on '#', so there must be no space before the first '#'.
         if (formatBizhawk) {
             inputlog.append("[Input]\r\nLogKey:#Power|Reset|#P1 Up|P1 Down|P1 Left|P1 Right|P1 Start|P1 Select|P1 B|P1 A|#P2 Up|P2 Down|P2 Left|P2 Right|P2 Start|P2 Select|P2 B|P2 A|\r\n");
-            //BizHawk boots a game one frame later than this emulator (see MovieImporter.BIZHAWK_FRAME_OFFSET),
-            //so its log starts with one extra blank frame - like the two generateFm2File() writes for FCEUX.
+            //Blank frames for however much later BizHawk boots a game than this emulator does (none now that both
+            //share a power-on state; see MovieImporter.BIZHAWK_FRAME_OFFSET) - like generateFm2File()'s for FCEUX.
             for (int i = 0; i < -MovieImporter.BIZHAWK_FRAME_OFFSET; i++) inputlog.append(movieInputLine(0, 0));
         }
     }
@@ -3031,8 +3052,8 @@ public class NESEmulator extends JFrame implements Runnable {
         content.append("NewPPU 0\r\n");
         content.append("RAMInitOption 0\r\n");
         content.append("comment author r08 to movie\r\n");
-        content.append("|0|........|........||\n");
-        content.append("|0|........|........||\n");
+        //FCEUX boots a game later than this emulator does (see MovieImporter.FCEUX_FRAME_OFFSET).
+        for (int i = 0; i < -MovieImporter.FCEUX_FRAME_OFFSET; i++) content.append("|0|........|........||\n");
         content.append(inputlog);
         try {
             Files.write(Paths.get(outputFilePath), content.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -3304,6 +3325,10 @@ public class NESEmulator extends JFrame implements Runnable {
         dumpVideoItem.addActionListener(e -> toggleVideoDump());
         emulationMenu.add(dumpVideoItem);
 
+        JMenuItem disassembleItem = new JMenuItem("Disassemble ROM...");
+        disassembleItem.addActionListener(e -> disassembleRom());
+        emulationMenu.add(disassembleItem);
+
         emulationMenu.addSeparator();
 
         JMenuItem fullScreenItem = new JMenuItem("Full Screen (F11)");
@@ -3335,9 +3360,16 @@ public class NESEmulator extends JFrame implements Runnable {
         tasMakerItem.addActionListener(e -> openTasMaker());
         toolsMenu.add(tasMakerItem);
 
-        JMenuItem preciseTracingItem = new JMenuItem("Precise Tracing...");
-        preciseTracingItem.addActionListener(e -> openPreciseTracing());
-        toolsMenu.add(preciseTracingItem);
+        //The boards described by files in res/Mappers (rescanned every time, so edits show up at once)
+        JMenuItem mapperFilesItem = new JMenuItem("Mapper Files...");
+        mapperFilesItem.addActionListener(e -> {
+            JTextArea area = new JTextArea(MapperLibrary.summary(), 14, 80);
+            area.setEditable(false);
+            area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+            JOptionPane.showMessageDialog(this, new JScrollPane(area), "Mapper Files", JOptionPane.PLAIN_MESSAGE);
+        });
+        toolsMenu.add(mapperFilesItem);
+        toolsMenu.add(createWifiMenu());
 
 
         JMenu debugMenu = new JMenu("Debug");
@@ -3345,6 +3377,10 @@ public class NESEmulator extends JFrame implements Runnable {
         JMenuItem traceItem = new JMenuItem("Trace");
         traceItem.addActionListener(e -> traceDialog.setVisible(true));
         debugMenu.add(traceItem);
+
+        JMenuItem preciseTracingItem = new JMenuItem("Precise Tracing...");
+        preciseTracingItem.addActionListener(e -> openPreciseTracing());
+        debugMenu.add(preciseTracingItem);
 
         JCheckBoxMenuItem oamDecayItem = new JCheckBoxMenuItem("Emulate OAM Decay", PPU.oamDecayEnabled);
         oamDecayItem.setToolTipText("OAM is DRAM: with rendering disabled for more than a few ms its contents decay to $00, as on real hardware.");
@@ -3751,6 +3787,104 @@ public class NESEmulator extends JFrame implements Runnable {
         }
     }
 
+    //Emulation > Disassemble ROM: pick a folder, and a ca65 project named after the loaded ROM is written inside it.
+    private void disassembleRom() {
+        if (currentRomFile == null || !currentRomFile.isFile()) {
+            JOptionPane.showMessageDialog(this, "Load a ROM first.", "Disassemble ROM", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setDialogTitle("Choose where to create the disassembly folder");
+        chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        chooser.setAcceptAllFileFilterUsed(false);
+        String lastDir = settings.getString("dir.disasm", null);
+        if (lastDir != null && new File(lastDir).isDirectory()) chooser.setCurrentDirectory(new File(lastDir));
+        if (chooser.showDialog(this, "Select Folder") != JFileChooser.APPROVE_OPTION) return;
+        File parent = chooser.getSelectedFile();
+        if (parent == null) return;
+        if (!parent.isDirectory()) parent = parent.getParentFile();
+        if (parent == null) return;
+        settings.set("dir.disasm", parent.getAbsolutePath());
+
+        File project = new File(parent, Disassembler.projectFolderName(currentRomFile));
+        String[] existing = project.list();
+        if (existing != null && existing.length > 0) {
+            int choice = JOptionPane.showConfirmDialog(this,
+                    "The folder already exists:\n" + project.getAbsolutePath() + "\n\nOverwrite the disassembly files in it?",
+                    "Disassemble ROM", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE);
+            if (choice != JOptionPane.OK_OPTION) return;
+        }
+        new DisassemblerDialog(this, currentRomFile, project).start();
+    }
+
+    //Tools > Wi-Fi: whether a cartridge with a Wi-Fi chip (the Rainbow board) may go online
+    private JMenu createWifiMenu() {
+        JMenu menu = new JMenu("Wi-Fi (Rainbow Cartridges)");
+        NetAccess.Mode[] modes = {NetAccess.Mode.DISABLED, NetAccess.Mode.ASK, NetAccess.Mode.ALLOW};
+        String[] labels = {"Disabled", "Ask Before Connecting", "Always Allow (Never Ask)"};
+        String[] tips = {
+                "The cartridge's Wi-Fi chip is switched off: games can never go online and nothing is ever asked.",
+                "A game can go online, but only after you have allowed each server it wants to reach.",
+                "Games go online on their own, without asking."};
+        ButtonGroup group = new ButtonGroup();
+        JRadioButtonMenuItem[] items = new JRadioButtonMenuItem[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            NetAccess.Mode mode = modes[i];
+            JRadioButtonMenuItem item = items[i] = new JRadioButtonMenuItem(labels[i], NetAccess.mode() == mode);
+            item.setToolTipText(tips[i]);
+            item.addActionListener(e -> {
+                if (mode == NetAccess.Mode.ALLOW && NetAccess.mode() != NetAccess.Mode.ALLOW) {
+                    int choice = JOptionPane.showConfirmDialog(this,
+                            "With this setting a game can connect to any server it chooses, send and receive data\n"
+                                    + "and download files without asking you first.\n\nOnly use it with games you trust. Switch it on?",
+                            "Always allow Wi-Fi", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                    if (choice != JOptionPane.YES_OPTION) {
+                        for (int k = 0; k < modes.length; k++) items[k].setSelected(modes[k] == NetAccess.mode());
+                        return;
+                    }
+                }
+                NetAccess.setMode(mode);
+                settings.set("wifi.mode", mode.name());
+            });
+            group.add(item);
+            menu.add(item);
+        }
+        menu.addSeparator();
+        JMenuItem forgetItem = new JMenuItem("Forget Allowed / Refused Servers");
+        forgetItem.setToolTipText("Answers are remembered until another ROM is loaded. This forgets them now, so the next attempt asks again.");
+        forgetItem.addActionListener(e -> NetAccess.forget());
+        menu.add(forgetItem);
+        return menu;
+    }
+
+    //The question behind "Ask Before Connecting". Called from the Wi-Fi chip's own thread (never the emulation
+    //thread), so it can simply wait for the answer; the game is paused while the question is on screen.
+    private boolean askWifiPermission(String who, String request) {
+        boolean[] allowed = {false};
+        Runnable ask = () -> {
+            boolean wasPaused = paused;
+            paused = true;
+            try {
+                Object[] options = {"Allow", "Don't Allow"};
+                int choice = JOptionPane.showOptionDialog(this,
+                        who + " wants to go online:\n\n    " + request + "\n\n"
+                                + "If you allow it, the game can send data to and receive data from that address.\n"
+                                + "Your answer is remembered until another ROM is loaded (Tools > Wi-Fi can forget it sooner).",
+                        "Wi-Fi permission", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE, null, options, options[1]);
+                allowed[0] = choice == 0;
+            } finally {
+                paused = wasPaused;
+            }
+        };
+        if (SwingUtilities.isEventDispatchThread()) ask.run();
+        else {
+            try { SwingUtilities.invokeAndWait(ask); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            catch (java.lang.reflect.InvocationTargetException e) { allowed[0] = false; }
+        }
+        return allowed[0];
+    }
+
     private void openRomChooser() {
         if (blockedByPreciseTrace()) return;
         JFileChooser fileChooser = inLastDir(new JFileChooser(), "rom");
@@ -3768,9 +3902,10 @@ public class NESEmulator extends JFrame implements Runnable {
             Cartridge cart = new Cartridge(selectedFile);
             generateSHA1Hash(selectedFile);
             cart.connectCPU(cpu);
+            NetAccess.forget(); //Wi-Fi permissions were given to the previous game, not this one
             synchronized (emulationLock) {
                 bus.insertCartridge(cart);
-                bus.hardReset(); //inserting a cartridge is a power-on, not a reset-button press
+                powerOn(); //inserting a cartridge is a power-on, not a reset-button press
             }
             renderFrameWithOverlay();
             System.out.println("Successfully loaded ROM: " + selectedFile.getName());
@@ -3858,18 +3993,35 @@ public class NESEmulator extends JFrame implements Runnable {
         }
     }
 
+    //True only while the user is simply playing: no TAS Maker, no movie or .r08 playback, no video dump.
+    private boolean inPlayMode() {
+        return !tasActive && playMovieInputs == null && r08Data == null && videoDumper == null;
+    }
+
+    //Power-on for the user-facing "insert cartridge" / "power cycle" actions. In play mode the console boots with
+    //hardware's unpredictable power-on flags; in every other mode the boot is the fixed one, so recorded input can
+    //never desync. (The TAS Maker, movie / .r08 playback and brute force call bus.hardReset() directly.)
+    //Callers hold emulationLock.
+    private void powerOn() {
+        if (inPlayMode()) bus.hardResetRandomized();
+        else bus.hardReset();
+    }
+
     //Full power-on cycle: also clears RAM (soft reset leaves RAM intact).
     private void powerCycle() {
         if (blockedByPreciseTrace()) return;
         if (!requireRom()) return;
         System.out.println("Power cycling (RAM cleared)...");
         synchronized (emulationLock) {
-            bus.hardReset();
+            powerOn();
         }
         renderFrameWithOverlay();
     }
 
     public static void main(String[] args) {
+        //Load the cartridge boards described in res/Mappers; a file with a mistake in it is reported here
+        //(and again in Tools > Mapper Files, and when a ROM asks for that board)
+        System.out.print(MapperLibrary.summary());
         //Swing components must be initialized on the EDT
         SwingUtilities.invokeLater(() -> {
             NESEmulator emulator = new NESEmulator();

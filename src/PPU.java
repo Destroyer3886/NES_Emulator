@@ -51,10 +51,11 @@ public class PPU {
     private final byte[] oam = new byte[256];       //Object Attribute Memory
 
     //OAM decay: OAM is DRAM refreshed only by sprite evaluation, so with rendering off
-    //a byte decays to $00 (nesdev "PPU OAM"). ~2 NTSC frames keeps AccuracyCoin's
-    //OAM Corruption / INC $4014 / $2007 Stress Test intact; fixed count so TAS replays are deterministic.
+    //a byte decays to $00 (nesdev "PPU OAM"). ~20 NTSC frames: blargg's oam_stress only
+    //refreshes OAM every ~7 frames with rendering off (and sprdma_and_dmc_dma reads it back 22ms after writing it) and
+    //both pass on hardware, so the cells must hold at least that long, while AccuracyCoin's OAM Corruption / INC $4014 / $2007 Stress Test stay intact; fixed count so TAS replays are deterministic.
     public static boolean oamDecayEnabled = true;
-    private static final int OAM_DECAY_DOTS = 180_000;
+    private static final int OAM_DECAY_DOTS = 1_800_000;
     private long dotClock = 0;
     private final long[] oamRefreshDot = new long[256];
 
@@ -145,6 +146,7 @@ public class PPU {
     //for the state machine); AccuracyCoin "ALE + Read" and "$2007 Stress Test" measure this.
     private static final int PPUDATA_READ_DELAY_DOTS = 5;
     private int ppuDataReadDelay = 0;
+    private int ppuDataReadBusyDots = 0;
     private int ppuDataReadAddr = 0;
     private boolean ppuDataIncPending = false;
 
@@ -222,14 +224,22 @@ public class PPU {
         0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08
     };
 
-    //Cold boot: PPUSTATUS "often" $A0, OAMADDR/PPUADDR $00, CIRAM mostly $FF, palette
-    //RAM at its observed boot contents, OAM fully decayed to $00.
-    public void hardReset() {
+    //The fixed cold boot, the one other emulators (BizHawk's NesHawk, Mesen, FCEUX) use: PPUSTATUS $00 - so
+    //the VBlank flag is clear and a game's "wait for two VBlanks" boot code really waits for two - with
+    //OAMADDR/PPUADDR $00, nametable RAM and OAM all $00, and palette RAM at its observed boot contents.
+    public static final int POWER_ON_STATUS = 0x00;
+    public static final int POWER_ON_NAMETABLE_FILL = 0x00;
+    public void hardReset() { hardReset(POWER_ON_STATUS, POWER_ON_NAMETABLE_FILL); }
+
+    //Power-on with a chosen PPUSTATUS and nametable RAM fill. On hardware the VBlank and sprite overflow flags
+    //come up in an unpredictable state (sprite 0 hit is always clear) and nametable RAM mostly $FF; callers
+    //that need reproducible boots use hardReset().
+    public void hardReset(int powerOnStatus, int nametableFill) {
         reset();
-        ppustatus = 0xA0;
+        ppustatus = powerOnStatus & 0xA0;
         oamaddr = 0; ppuaddr = 0; v = 0;
         a12 = false; a12History = 0; a12AtCart = false;
-        java.util.Arrays.fill(nametables, (byte) 0xFF);
+        java.util.Arrays.fill(nametables, (byte) nametableFill);
         for (int i = 0; i < 32; i++) paletteRam[i] = (byte) PALETTE_POWER_ON[i];
         java.util.Arrays.fill(oam, (byte) 0);
         dotClock = 0;
@@ -246,6 +256,7 @@ public class PPU {
         //fire an NMI, a stale evaluation marker could skip a scanline's sprite evaluation), so the same movie
         //could play back differently after a seek.
         nmiVblLevel = false; pendingVblNmiEdge = false; suppressVblSet = false;
+        pendingVblNmiDelay = 0; skipDotLatched = false;
         nmiLine = false;
         octalLatch = 0;
         ppuDataReadThisDot = false; ppuDataReadServiced = false;
@@ -286,7 +297,8 @@ public class PPU {
         int scrollX, scrollY;
         int cycle, scanline;
         boolean lastFrameHadHit, hitOccurredThisFrame;
-        boolean nmiLine, nmiVblLevel, suppressVblSet, vblankStarted, pendingVblNmiEdge, oddFrame;
+        boolean nmiLine, nmiVblLevel, suppressVblSet, vblankStarted, pendingVblNmiEdge, oddFrame, skipDotLatched;
+        int pendingVblNmiDelay;
         boolean a12, a12AtCart;
         int a12History;
         int[] sprShiftLo, sprShiftHi, sprAttrLatch, sprCounter, sprPixelOut;
@@ -331,6 +343,7 @@ public class PPU {
         s.lastFrameHadHit = lastFrameHadHit; s.hitOccurredThisFrame = hitOccurredThisFrame;
         s.nmiLine = nmiLine; s.nmiVblLevel = nmiVblLevel; s.suppressVblSet = suppressVblSet; s.oddFrame = oddFrame;
         s.vblankStarted = vblankStarted; s.pendingVblNmiEdge = pendingVblNmiEdge;
+        s.pendingVblNmiDelay = pendingVblNmiDelay; s.skipDotLatched = skipDotLatched;
         s.sprShiftLo = sprShiftLo.clone();
         s.sprShiftHi = sprShiftHi.clone();
         s.sprAttrLatch = sprAttrLatch.clone();
@@ -387,6 +400,7 @@ public class PPU {
         lastFrameHadHit = s.lastFrameHadHit; hitOccurredThisFrame = s.hitOccurredThisFrame;
         nmiLine = s.nmiLine; nmiVblLevel = s.nmiVblLevel; suppressVblSet = s.suppressVblSet; oddFrame = s.oddFrame;
         vblankStarted = s.vblankStarted; pendingVblNmiEdge = s.pendingVblNmiEdge;
+        pendingVblNmiDelay = s.pendingVblNmiDelay; skipDotLatched = s.skipDotLatched;
         System.arraycopy(s.sprShiftLo, 0, sprShiftLo, 0, sprShiftLo.length);
         System.arraycopy(s.sprShiftHi, 0, sprShiftHi, 0, sprShiftHi.length);
         System.arraycopy(s.sprAttrLatch, 0, sprAttrLatch, 0, sprAttrLatch.length);
@@ -684,6 +698,10 @@ public class PPU {
             }
 
             case 0x2007: { //PPUDATA
+                //A second read one CPU cycle after another finds the read state machine still busy and is
+                //ignored (blargg dmc_dma_during_read4 "double_2007_read"); the CPU sees the bus's last value.
+                if (ppuDataReadBusyDots > 0) return (byte) ppuDataBus;
+                ppuDataReadBusyDots = 4;
                 flushPendingV();
                 if (!fetchesOwnBus()) setBusA12(v);
                 byte data = readBuffer;
@@ -693,10 +711,12 @@ public class PPU {
                     ppuDataReadAddr = v;
                     ppuDataReadDelay = PPUDATA_READ_DELAY_DOTS;
                 } else {
-                    readBuffer = (v >= 0x3F00) ? peekNametable((v - 0x1000) & 0x2FFF) : ppuRead(v);
+                    readBuffer = ((v & 0x3FFF) >= 0x3F00) ? peekNametable((v - 0x1000) & 0x2FFF) : ppuRead(v);
                 }
 
-                if (v >= 0x3F00) {
+                //v carries a 15th bit (fine Y's top bit) that the address bus doesn't, so decode on 14 bits:
+                //$3FFF steps to $0000, not into the palette (test_ppu_read_buffer "reading $2007 thrice").
+                if ((v & 0x3FFF) >= 0x3F00) {
                     //Palette reads are unbuffered with open-bus upper 2 bits; greyscale masks the
                     //read path only (AccuracyCoin "Palette RAM Quirks" tests 6/7).
                     int pal = ppuRead(v) & 0x3F;
@@ -888,8 +908,12 @@ public class PPU {
         }
     }
 
-    //NMI line's rising edge lags the $2002 VBlank flag by 1 dot.
+    //NMI line's rising edge reaches the CPU's edge detector 2 dots after the $2002 VBlank flag sets (blargg
+    //ppu_vbl_nmi 05-nmi_timing/06-suppression/08-nmi_off_timing sweep this one dot at a time).
     private boolean pendingVblNmiEdge = false;
+    private static final int VBL_NMI_EDGE_DELAY_DOTS = 2;
+    private int pendingVblNmiDelay = 0;
+    private boolean skipDotLatched = false;
 
     //A $2001 write reaches rendering 4 dots later (rest of the CPU cycle + ~2 dots propagation);
     //AccuracyCoin "BG Serial In" and the "Stale" tests depend on this lag.
@@ -936,6 +960,7 @@ public class PPU {
         if (pendingMaskDelay > 0 && --pendingMaskDelay == 0) applyPpuMask(pendingMaskValue);
         if (pendingVDelay > 0 && --pendingVDelay == 0) { v = pendingVValue; if (!fetchesOwnBus()) setBusA12(v); }
 
+        if (ppuDataReadBusyDots > 0) ppuDataReadBusyDots--;
         ppuDataReadThisDot = ppuDataReadDelay > 0 && --ppuDataReadDelay == 0;
         ppuDataReadServiced = false;
 
@@ -944,7 +969,7 @@ public class PPU {
             if (ppuDataBusDecay == 0) ppuDataBus = 0;
         }
 
-        if (pendingVblNmiEdge) {
+        if (pendingVblNmiDelay > 0 && --pendingVblNmiDelay == 0) {
             pendingVblNmiEdge = false;
             updateNmiLine();
         }
@@ -963,7 +988,7 @@ public class PPU {
         //No fetch hijacked this Read, so the buffer fills from the requested address.
         if (ppuDataReadThisDot && !ppuDataReadServiced) {
             int a = ppuDataReadAddr;
-            readBuffer = (a >= 0x3F00) ? peekNametable((a - 0x1000) & 0x2FFF) : ppuRead(a);
+            readBuffer = ((a & 0x3FFF) >= 0x3F00) ? peekNametable((a - 0x1000) & 0x2FFF) : ppuRead(a);
         }
         if (ppuDataReadThisDot && ppuDataIncPending) {
             ppuDataIncPending = false;
@@ -1035,7 +1060,13 @@ public class PPU {
 
         //Odd-frame dot skip: with rendering on, every other pre-render line ends at dot 339
         //(AccuracyCoin's Sync_ToPreRenderDot324 detects this parity).
-        boolean skipLastDot = scanline == 261 && cycle == 340 && oddFrame && renderingEnabled;
+        //The decision is made on dot 339 (blargg ppu_vbl_nmi "10-even_odd_timing" brackets the latest $2001 write that still skips).
+        //and the skip logic sees a $2001 write 2 dots before the rest of the rendering pipeline does.
+        if (scanline == 261 && cycle == 339) {
+            int m = (pendingMaskDelay > 0 && pendingMaskDelay <= 2) ? pendingMaskValue : ppumask;
+            skipDotLatched = oddFrame && (m & 0x18) != 0;
+        }
+        boolean skipLastDot = scanline == 261 && cycle == 340 && skipDotLatched;
 
         if (cycle >= 341 || skipLastDot) {
             cycle = 0;
@@ -1067,6 +1098,7 @@ public class PPU {
                 ppustatus |= 0x80;
                 nmiVblLevel = true;
                 pendingVblNmiEdge = true;
+                pendingVblNmiDelay = VBL_NMI_EDGE_DELAY_DOTS;
             }
             suppressVblSet = false;
         }
@@ -1308,8 +1340,14 @@ public class PPU {
             secondaryOam[(evalSecCount - 1) * 4 + (4 - evalCopyRemaining)] = (byte) val;
             advanceEvalAddrWrap(1);
             evalCopyRemaining--;
+        } else if (evalSecWriteFrozen) {
+            //All 64 objects have been looked at: the remaining steps only read Y bytes and step n, finding
+            //nothing more (otherwise a line with fewer than 8 sprites would count its first ones twice and
+            //raise overflow - blargg sprite_overflow_tests "2.Details" #9).
+            evalAddr = (evalAddr + 4) & 0xFF & 0xFC;
+            evalAddrTotalAdvance += 4;
         } else if (evalSecCount < 8) {
-            if (!evalSecWriteFrozen) secondaryOam[evalSecCount * 4] = (byte) val; //speculative Y copy
+            secondaryOam[evalSecCount * 4] = (byte) val; //speculative Y copy
             //OAM Y is the top row minus 1 (Y=0 first displays on scanline 1).
             int diff = evalTargetScanline - (val + 1);
             boolean inRange = diff >= 0 && diff < spriteHeight;
